@@ -323,10 +323,19 @@ class GatewayAuthorizationMixin:
         # SessionSource, and an explicit identity check refuses to authorize a
         # non-bool stand-in (e.g. a MagicMock attribute auto-vivifies truthy in
         # tests) — defensive against accidental fail-open.
-        if source.delivered_via_upstream_relay is True or self._adapter_authorization_is_upstream(
-            source.platform,
-            profile=source.profile,
-        ):
+        if source.delivered_via_upstream_relay is True:
+            # Transport authentication proves only that the event came from the
+            # configured connector.  Relay V2 carries a separate verified actor;
+            # only the owner role may cross Hermes' privileged authorization
+            # boundary.  Legacy connectors omit the actor fields and retain the
+            # historical behavior until V2 is explicitly enabled connector-side.
+            role = getattr(source, "verified_actor_role", None)
+            if role is None:
+                return True
+            return getattr(source, "verified_actor_identity_verified", False) is True and role in {
+                "owner_of_this_agent", "participant_not_owner"
+            }
+        if self._adapter_authorization_is_upstream(source.platform, profile=source.profile):
             return True
 
         user_id = source.user_id

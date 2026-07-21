@@ -90,6 +90,17 @@ class GatewaySlashCommandsMixin:
 
     async_session_store: AsyncSessionStore
 
+    @staticmethod
+    def _relay_owner_required(source: SessionSource) -> bool:
+        """True when a Relay V2 actor is present but is not this agent's owner."""
+        role = getattr(source, "verified_actor_role", None)
+        if role is None:
+            return False
+        return not (
+            getattr(source, "verified_actor_identity_verified", False) is True
+            and role == "owner_of_this_agent"
+        )
+
     def _typed_command_prefix_for(self, platform) -> str:
         """Return the prefix users can always type to reach Hermes commands.
 
@@ -106,6 +117,8 @@ class GatewaySlashCommandsMixin:
     async def _handle_reset_command(self, event: MessageEvent) -> Union[str, EphemeralReply]:
         """Handle /new or /reset command."""
         source = event.source
+        if self._relay_owner_required(source):
+            return EphemeralReply("Only the verified owner may reset this Hermes session.")
         
         # Get existing session key
         session_key = self._session_key_for_source(source)
@@ -3155,6 +3168,8 @@ class GatewaySlashCommandsMixin:
 
     async def _handle_yolo_command(self, event: MessageEvent) -> Union[str, EphemeralReply]:
         """Handle /yolo — toggle dangerous command approval bypass for this session only."""
+        if self._relay_owner_required(event.source):
+            return EphemeralReply("Only the verified owner may change approval policy.")
         from tools.approval import (
             disable_session_yolo,
             enable_session_yolo,
@@ -4617,6 +4632,8 @@ class GatewaySlashCommandsMixin:
             /approve all always   — approve all + remember permanently
         """
         source = event.source
+        if self._relay_owner_required(source):
+            return "Only the verified owner may approve tool execution."
         session_key = self._session_key_for_source(source)
 
         from tools.approval import (

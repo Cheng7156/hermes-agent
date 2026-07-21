@@ -924,6 +924,33 @@ def _message_timestamps_enabled(user_config: Optional[dict]) -> bool:
     return bool(mt)
 
 
+def _clean_api_and_transcript_user_text(
+    event: Any,
+    message_text: str,
+    *,
+    tz: Any,
+) -> tuple[str, str, Any]:
+    """Split API-only current-turn text from its durable transcript form.
+
+    Most adapters persist the prepared text verbatim. Relay observation V2
+    supplies ``event.transcript_text`` so recent observation projection can be
+    prepended to the API input without entering canonical history and being
+    replayed/injected again on later turns.
+    """
+    from gateway.message_timestamps import strip_leading_message_timestamps
+
+    clean_api, embedded_ts = strip_leading_message_timestamps(message_text, tz=tz)
+    transcript_text = getattr(event, "transcript_text", None)
+    if not isinstance(transcript_text, str):
+        return clean_api, clean_api, embedded_ts
+    clean_transcript, transcript_ts = strip_leading_message_timestamps(
+        transcript_text, tz=tz
+    )
+    return clean_api, clean_transcript, (
+        transcript_ts if transcript_ts is not None else embedded_ts
+    )
+
+
 def _build_gateway_agent_history(
     history: List[Dict[str, Any]],
     *,
@@ -12792,14 +12819,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             from gateway.message_timestamps import (
                 coerce_message_timestamp as _coerce_msg_ts,
                 render_user_content_with_timestamp as _render_msg_ts,
-                strip_leading_message_timestamps as _strip_msg_ts,
             )
             _evt_tz = _get_evt_tz()
             _evt_ts = getattr(event, "timestamp", None)
             if message_text and isinstance(message_text, str):
-                _clean_message_text, _embedded_ts = _strip_msg_ts(
-                    message_text, tz=_evt_tz)
-                persist_user_message = _clean_message_text
+                (
+                    _clean_message_text,
+                    persist_user_message,
+                    _embedded_ts,
+                ) = _clean_api_and_transcript_user_text(
+                    event, message_text, tz=_evt_tz
+                )
                 _event_epoch = _coerce_msg_ts(_evt_ts, tz=_evt_tz)
                 persist_user_timestamp = (
                     _event_epoch if _event_epoch is not None else _embedded_ts
@@ -18470,6 +18500,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
                 _adapter = self._adapter_for_source(source)
                 if _adapter:
+                    if getattr(
+                        _adapter, "REQUIRES_ATOMIC_TERMINAL_DELIVERY", False
+                    ) is True:
+                        raise RuntimeError(
+                            "skip streaming for atomic durable relay results"
+                        )
                     _pause_typing_before_finalize = None
                     if source.platform == Platform.TELEGRAM and hasattr(_adapter, "pause_typing_for_chat"):
                         def _pause_typing_before_finalize(
@@ -18682,26 +18718,42 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         multiplexing is off this is a transparent pass-through — zero behavior
         change for single-profile gateways.
         """
-        if not getattr(getattr(self, "config", None), "multiplex_profiles", False):
-            return await self._run_agent_inner(
-                message, context_prompt, history, source, session_id,
-                session_key=session_key, run_generation=run_generation,
-                _interrupt_depth=_interrupt_depth, event_message_id=event_message_id,
-                channel_prompt=channel_prompt, moa_config=moa_config,
-                persist_user_message=persist_user_message,
-                persist_user_timestamp=persist_user_timestamp,
-            )
+        _relay_token = None
+        _relay_invocation_id = getattr(source, "relay_invocation_id", None)
+        if _relay_invocation_id:
+            from gateway.relay.actor_context import set_verified_actor
+            _relay_token = set_verified_actor({
+                "actor_id": getattr(source, "verified_actor_id", None),
+                "display_name": getattr(source, "user_name", None),
+                "role": getattr(source, "verified_actor_role", None),
+                "verified_by": "relay_v2_session_source",
+                "identity_epoch": getattr(source, "verified_actor_authorization_epoch", None),
+            }, _relay_invocation_id)
+        try:
+            if not getattr(getattr(self, "config", None), "multiplex_profiles", False):
+                return await self._run_agent_inner(
+                    message, context_prompt, history, source, session_id,
+                    session_key=session_key, run_generation=run_generation,
+                    _interrupt_depth=_interrupt_depth, event_message_id=event_message_id,
+                    channel_prompt=channel_prompt, moa_config=moa_config,
+                    persist_user_message=persist_user_message,
+                    persist_user_timestamp=persist_user_timestamp,
+                )
 
-        profile_home = self._resolve_profile_home_for_source(source)
-        with _profile_runtime_scope(profile_home):
-            return await self._run_agent_inner(
-                message, context_prompt, history, source, session_id,
-                session_key=session_key, run_generation=run_generation,
-                _interrupt_depth=_interrupt_depth, event_message_id=event_message_id,
-                channel_prompt=channel_prompt, moa_config=moa_config,
-                persist_user_message=persist_user_message,
-                persist_user_timestamp=persist_user_timestamp,
-            )
+            profile_home = self._resolve_profile_home_for_source(source)
+            with _profile_runtime_scope(profile_home):
+                return await self._run_agent_inner(
+                    message, context_prompt, history, source, session_id,
+                    session_key=session_key, run_generation=run_generation,
+                    _interrupt_depth=_interrupt_depth, event_message_id=event_message_id,
+                    channel_prompt=channel_prompt, moa_config=moa_config,
+                    persist_user_message=persist_user_message,
+                    persist_user_timestamp=persist_user_timestamp,
+                )
+        finally:
+            if _relay_token is not None:
+                from gateway.relay.actor_context import reset_verified_actor
+                reset_verified_actor(_relay_token)
 
     def _profile_name_for_source(self, source: SessionSource) -> Optional[str]:
         """Resolve the profile name for an inbound source via configured routes.
@@ -19924,6 +19976,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
                     _adapter = self._adapter_for_source(source)
                     if _adapter:
+                        if getattr(
+                            _adapter, "REQUIRES_ATOMIC_TERMINAL_DELIVERY", False
+                        ) is True:
+                            raise RuntimeError(
+                                "skip streaming for atomic durable relay results"
+                            )
                         _pause_typing_before_finalize = None
                         if source.platform == Platform.TELEGRAM and hasattr(_adapter, "pause_typing_for_chat"):
                             def _pause_typing_before_finalize(

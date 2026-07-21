@@ -2967,6 +2967,15 @@ DEFAULT_CONFIG = {
     # Gateway settings — control how messaging platforms (Telegram, Discord,
     # Slack, etc.) deliver agent-produced files as native attachments.
     "gateway": {
+        # Relay observation protocol V2. ``auto`` enables it only when the
+        # connector descriptor advertises the complete atomic capability set;
+        # ``disabled`` keeps the entire connection on the legacy protocol.
+        # Projection quotas are connector-owned descriptor fields
+        # (recent_raw_messages / max_projection_tokens), not local settings.
+        # Missing or invalid descriptor values fail closed to zero.
+        "relay": {
+            "observation_mode": "auto",
+        },
         # Durable delivery-obligation ledger: final agent responses are
         # recorded in state.db around the platform send, and a gateway that
         # died between finalize and platform ACK redelivers the stored

@@ -90,6 +90,26 @@ def test_from_json_fills_optional_defaults():
     assert d.pii_safe is False
     assert d.platform_hint == ""
     assert d.emoji == "\U0001f50c"
+    assert d.recent_raw_messages == 0
+    assert d.max_projection_tokens == 0
+
+
+def test_observation_projection_quotas_are_connector_owned_and_bounded():
+    raw = _telegram_descriptor(
+        recent_raw_messages=999,
+        max_projection_tokens=999999,
+    ).to_json()
+    restored = CapabilityDescriptor.from_json(raw)
+    assert restored.recent_raw_messages == 200
+    assert restored.max_projection_tokens == 65536
+
+
+def test_invalid_observation_projection_quotas_fail_closed():
+    raw = _telegram_descriptor().to_json()
+    raw = raw[:-1] + ', "recent_raw_messages": -1, "max_projection_tokens": "bad"}'
+    restored = CapabilityDescriptor.from_json(raw)
+    assert restored.recent_raw_messages == 0
+    assert restored.max_projection_tokens == 0
 
 
 def test_module_is_marked_experimental():

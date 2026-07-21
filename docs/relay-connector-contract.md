@@ -52,6 +52,14 @@ JSON object. Source of truth: `gateway/relay/descriptor.py`.
 | `platform_hint` | string | no | System-prompt platform hint. |
 | `pii_safe` | bool | no | Redact PII in session descriptions. |
 | `supports_context` | bool | no | Whether the connector can supply surrounding channel/group **context** for an addressed turn on this platform (Model A on-demand history fetch — Discord/Slack/Matrix; Model B passive buffer — Telegram/Signal/WhatsApp). Default false ⇒ no `context` is attached to inbound events. See §3. |
+| `observation_protocol_version` | int | no | Observation protocol version. V2 requires exact value `1`; default `0` disables observation negotiation. |
+| `supports_observe_batch_v1` | bool | no | Connector supports durable `observe_batch_v1` ingestion. |
+| `supports_invoke_observation_v1` | bool | no | Connector supports `invoke_observation_v1` with ordered observation barriers. |
+| `supports_durable_run_result_v1` | bool | no | Connector supports one atomic durable terminal result proposal per invocation. |
+| `supports_verified_actor_v1` | bool | no | Connector supplies the verified current-actor identity envelope. |
+| `supports_run_terminated_v1` | bool | no | Connector accepts explicit invocation termination frames. |
+| `recent_raw_messages` | int | no | Connector-owned maximum count of historical observations Hermes may project into one V2 model turn. `0`/missing disables projection; Hermes clamps to `0..200` and never expands it from local config. |
+| `max_projection_tokens` | int | no | Connector-owned approximate token budget for that projection. `0`/missing disables projection; Hermes enforces an approximate four-characters-per-token hard bound and clamps to `0..65536`. |
 
 Most fields are a projection of the gateway's existing `PlatformEntry`; the
 runtime-only fields (`len_unit`, `supports_*`, `markdown_dialect`) come from the

@@ -44,6 +44,21 @@ def test_supports_draft_streaming_follows_descriptor():
     assert _adapter(supports_draft_streaming=True).supports_draft_streaming() is True
 
 
+def test_v2_disables_stream_chunking_for_atomic_terminal_result():
+    adapter = _adapter(
+        observation_protocol_version=1,
+        supports_observe_batch_v1=True,
+        supports_invoke_observation_v1=True,
+        supports_durable_run_result_v1=True,
+        supports_verified_actor_v1=True,
+        supports_run_terminated_v1=True,
+        recent_raw_messages=12,
+        max_projection_tokens=2048,
+    )
+    assert adapter.REQUIRES_ATOMIC_TERMINAL_DELIVERY is True
+    assert adapter.SUPPORTS_MESSAGE_EDITING is False
+
+
 def test_len_fn_utf16_counts_code_units():
     a = _adapter(len_unit="utf16")
     # An astral-plane emoji is two UTF-16 code units.

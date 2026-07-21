@@ -203,6 +203,15 @@ class SessionSource:
     # deliberately excluded from ``to_dict``/``from_dict`` so a peer can never
     # forge it across the wire or have it restored from persistence.
     delivered_via_upstream_relay: bool = False
+    # Relay V2 actor identity is verified by the connector but remains distinct
+    # from transport trust.  These fields are local-only execution metadata and
+    # are intentionally omitted from persisted/wire SessionSource serializers.
+    verified_actor_id: Optional[str] = None
+    verified_actor_role: Optional[str] = None
+    verified_actor_identity_verified: bool = False
+    verified_actor_allowed_capabilities: tuple[str, ...] = ()
+    verified_actor_authorization_epoch: Optional[str] = None
+    relay_invocation_id: Optional[str] = None
 
     def __post_init__(self) -> None:
         # D-Q2.5 dual-field reconciliation: `scope_id` is canonical, `guild_id`

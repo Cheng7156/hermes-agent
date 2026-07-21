@@ -15,6 +15,7 @@ Key design decisions:
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import random
@@ -23,6 +24,7 @@ import sqlite3
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 from agent.memory_manager import sanitize_context
@@ -896,6 +898,103 @@ CREATE TABLE IF NOT EXISTS async_delegations (
     delivery_claimed_at REAL
 );
 
+-- Relay observation V2 deliberately lives outside the canonical messages
+-- transcript.  Observations are untrusted conversation facts; persisting them
+-- here must not increment sessions.message_count or make them executable chat
+-- history.
+CREATE TABLE IF NOT EXISTS conversation_observations (
+    observation_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    accept_seq INTEGER NOT NULL,
+    conversation_seq INTEGER NOT NULL,
+    occurred_at TEXT,
+    event_id TEXT,
+    platform_message_id TEXT,
+    accepted_at TEXT,
+    verified_actor_json TEXT,
+    addressing_json TEXT,
+    reply_context_json TEXT,
+    content_json TEXT,
+    media_json TEXT,
+    payload_json TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    UNIQUE(conversation_id, conversation_seq)
+);
+
+CREATE TABLE IF NOT EXISTS observation_cursors (
+    conversation_id TEXT PRIMARY KEY,
+    durable_through_conversation_seq INTEGER NOT NULL DEFAULT 0,
+    highest_seen_conversation_seq INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL
+);
+
+-- Compact identity/hash tombstones preserve idempotency after old projection
+-- payloads are retired.  Without them, a replay below the durable cursor could
+-- be reinserted with different content after retention pruning.
+CREATE TABLE IF NOT EXISTS conversation_observation_tombstones (
+    conversation_id TEXT NOT NULL,
+    conversation_seq INTEGER NOT NULL,
+    observation_id TEXT NOT NULL UNIQUE,
+    payload_hash TEXT NOT NULL,
+    retired_at REAL NOT NULL,
+    PRIMARY KEY (conversation_id, conversation_seq)
+);
+
+CREATE TABLE IF NOT EXISTS relay_invocations (
+    invocation_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    current_observation_id TEXT,
+    current_payload_hash TEXT,
+    required_context_seq INTEGER NOT NULL DEFAULT 0,
+    trigger_kind TEXT NOT NULL DEFAULT 'explicit',
+    require_visible_reply INTEGER NOT NULL DEFAULT 0,
+    agent_session_json TEXT,
+    verified_actor_json TEXT,
+    request_hash TEXT NOT NULL,
+    state TEXT NOT NULL,
+    result_json TEXT,
+    result_hash TEXT,
+    proposal_id TEXT,
+    error TEXT,
+    dispatch_lease_until REAL,
+    dispatch_token TEXT,
+    dispatch_owner TEXT,
+    dispatch_generation INTEGER NOT NULL DEFAULT 0,
+    dispatch_attempts INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS relay_proposals (
+    proposal_id TEXT PRIMARY KEY,
+    invocation_id TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    state TEXT NOT NULL,
+    receipt_json TEXT,
+    dispatch_token TEXT,
+    dispatch_generation INTEGER,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    FOREIGN KEY (invocation_id) REFERENCES relay_invocations(invocation_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_observations_conversation_seq
+    ON conversation_observations(conversation_id, conversation_seq);
+CREATE INDEX IF NOT EXISTS idx_relay_invocations_conversation
+    ON relay_invocations(conversation_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_relay_proposals_invocation
+    ON relay_proposals(invocation_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_relay_invocations_retention
+    ON relay_invocations(state, updated_at);
+CREATE INDEX IF NOT EXISTS idx_relay_proposals_retention
+    ON relay_proposals(state, updated_at);
+CREATE INDEX IF NOT EXISTS idx_observations_retention
+    ON conversation_observations(conversation_id, conversation_seq, created_at);
+CREATE INDEX IF NOT EXISTS idx_observation_tombstones_id
+    ON conversation_observation_tombstones(observation_id);
+
 CREATE INDEX IF NOT EXISTS idx_sessions_source ON sessions(source);
 CREATE INDEX IF NOT EXISTS idx_sessions_source_id ON sessions(source, id);
 CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
@@ -1022,6 +1121,12 @@ class SessionDB:
     _IMPORT_MAX_TOTAL_MESSAGES = 50_000
     _IMPORT_MAX_SESSION_BYTES = 5 * 1024 * 1024
     _IMPORT_MAX_TOTAL_BYTES = 25 * 1024 * 1024
+    # Relay V2 audit rows are intentionally retained long enough for durable
+    # retries/reconciliation, then pruned incrementally on later V2 commits.
+    # Active invocation state and the cursor's durable boundary/gap suffix are
+    # excluded by SQL, so retention can never manufacture a context gap.
+    _RELAY_V2_RETENTION_SECONDS = 30 * 24 * 60 * 60
+    _RELAY_V2_RETENTION_INTERVAL_SECONDS = 60 * 60
 
     def __init__(self, db_path: Path = None, read_only: bool = False):
         self.db_path = db_path or DEFAULT_DB_PATH
@@ -1029,6 +1134,7 @@ class SessionDB:
 
         self._lock = threading.Lock()
         self._write_count = 0
+        self._relay_v2_last_retention_at = 0.0
         # One-shot guard for the runtime FTS rebuild recovery on the write
         # path. A corrupt FTS shadow table makes EVERY message write raise
         # the malformed/corrupt error class via the sync triggers; we repair
@@ -4272,6 +4378,592 @@ class SessionDB:
             return msg_id
 
         return self._execute_write(_do)
+
+    @staticmethod
+    def _relay_canonical_json(value: Any) -> str:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+    @classmethod
+    def _relay_hash(cls, value: Any) -> str:
+        return hashlib.sha256(cls._relay_canonical_json(value).encode("utf-8")).hexdigest()
+
+    def _maybe_prune_relay_v2_retention(self, conn, now: float) -> Dict[str, int]:
+        """Best-effort bounded retention for durable Relay V2 state.
+
+        Only fully completed, receipt-backed proposal/invocation pairs older
+        than the retention cutoff are removed.  Observation pruning is more
+        conservative: it keeps every row at/after each cursor's durable
+        boundary (including an out-of-order gap suffix), every observation
+        referenced by a retained invocation, and the full projection range of
+        any non-completed invocation. Retired payloads leave an immutable
+        identity/hash tombstone so ancient retries remain duplicate-or-conflict
+        instead of becoming fresh input. A cleanup failure never rolls back the
+        protocol commit that triggered it.
+        """
+        interval = max(0.0, float(self._RELAY_V2_RETENTION_INTERVAL_SECONDS))
+        if now - self._relay_v2_last_retention_at < interval:
+            return {"proposals": 0, "invocations": 0, "observations": 0}
+        self._relay_v2_last_retention_at = now
+        cutoff = now - max(1.0, float(self._RELAY_V2_RETENTION_SECONDS))
+        try:
+            proposals = conn.execute(
+                """DELETE FROM relay_proposals
+                   WHERE state='committed' AND receipt_json IS NOT NULL AND updated_at<?
+                     AND EXISTS (
+                       SELECT 1 FROM relay_invocations i
+                       WHERE i.invocation_id=relay_proposals.invocation_id
+                         AND i.state='completed' AND i.updated_at<?
+                     )""",
+                (cutoff, cutoff),
+            ).rowcount
+            invocations = conn.execute(
+                """DELETE FROM relay_invocations
+                   WHERE state='completed' AND updated_at<?
+                     AND NOT EXISTS (
+                       SELECT 1 FROM relay_proposals p
+                       WHERE p.invocation_id=relay_invocations.invocation_id
+                     )""",
+                (cutoff,),
+            ).rowcount
+            conn.execute(
+                """INSERT OR IGNORE INTO conversation_observation_tombstones
+                   (conversation_id, conversation_seq, observation_id, payload_hash, retired_at)
+                   SELECT o.conversation_id, o.conversation_seq, o.observation_id,
+                          o.payload_hash, ?
+                   FROM conversation_observations AS o
+                   WHERE o.created_at<?
+                     AND EXISTS (
+                       SELECT 1 FROM observation_cursors c
+                       WHERE c.conversation_id=o.conversation_id
+                         AND o.conversation_seq<c.durable_through_conversation_seq
+                     )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM relay_invocations i
+                       WHERE i.current_observation_id=o.observation_id
+                     )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM relay_invocations i
+                       WHERE i.conversation_id=o.conversation_id
+                         AND i.state<>'completed'
+                         AND o.conversation_seq<=i.required_context_seq
+                     )""",
+                (now, cutoff),
+            )
+            observations = conn.execute(
+                """DELETE FROM conversation_observations AS o
+                   WHERE o.created_at<?
+                     AND EXISTS (
+                       SELECT 1 FROM observation_cursors c
+                       WHERE c.conversation_id=o.conversation_id
+                         AND o.conversation_seq<c.durable_through_conversation_seq
+                     )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM relay_invocations i
+                       WHERE i.current_observation_id=o.observation_id
+                     )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM relay_invocations i
+                       WHERE i.conversation_id=o.conversation_id
+                         AND i.state<>'completed'
+                         AND o.conversation_seq<=i.required_context_seq
+                     )
+                     AND EXISTS (
+                       SELECT 1 FROM conversation_observation_tombstones t
+                       WHERE t.conversation_id=o.conversation_id
+                         AND t.conversation_seq=o.conversation_seq
+                         AND t.observation_id=o.observation_id
+                         AND t.payload_hash=o.payload_hash
+                     )""",
+                (cutoff,),
+            ).rowcount
+            return {
+                "proposals": int(proposals),
+                "invocations": int(invocations),
+                "observations": int(observations),
+            }
+        except Exception:
+            logger.warning("Relay V2 retention cleanup failed", exc_info=True)
+            return {"proposals": 0, "invocations": 0, "observations": 0}
+
+    def commit_observation_batch(
+        self,
+        conversation_id: str,
+        observations: List[Dict[str, Any]],
+        *,
+        batch_hash: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Durably and idempotently commit Relay V2 observations.
+
+        The returned cursor is computed in the same transaction as the inserts;
+        callers may emit an ACK only after this method returns successfully.
+        """
+        if not conversation_id or not isinstance(observations, list):
+            raise ValueError("conversation_id and observations are required")
+        _batch_items = []
+        for _raw in sorted(observations, key=lambda item: int(item.get("conversation_seq") or 0)):
+            _hash_input = dict(_raw)
+            _hash_input.pop("payload_hash", None)
+            _batch_items.append(self._relay_hash(_hash_input))
+        _batch_envelope = {
+            "conversation_id": conversation_id,
+            "first_conversation_seq": min((int(v.get("conversation_seq") or 0) for v in observations), default=0),
+            "last_conversation_seq": max((int(v.get("conversation_seq") or 0) for v in observations), default=0),
+            "payload_hashes": _batch_items,
+        }
+        actual_batch_hash = self._relay_hash(_batch_envelope)
+        if batch_hash and batch_hash != actual_batch_hash:
+            raise ValueError("batch_hash conflict")
+
+        def _do(conn):
+            now = time.time()
+            items: List[Dict[str, Any]] = []
+            highest = 0
+            for raw in observations:
+                if not isinstance(raw, dict):
+                    raise ValueError("observation must be an object")
+                observation_id = str(raw.get("observation_id") or "").strip()
+                accept_seq = int(raw.get("accept_seq") or 0)
+                conversation_seq = int(raw.get("conversation_seq") or 0)
+                if not observation_id or accept_seq <= 0 or conversation_seq <= 0:
+                    raise ValueError("observation_id, accept_seq and conversation_seq are required")
+                actor = raw.get("verified_actor") or {}
+                role = actor.get("role") if isinstance(actor, dict) else None
+                if role not in {"owner_of_this_agent", "participant_not_owner"}:
+                    raise ValueError("invalid verified_actor.role")
+                hash_input = dict(raw)
+                supplied_payload_hash = str(hash_input.pop("payload_hash", "") or "")
+                payload_hash = self._relay_hash(hash_input)
+                if supplied_payload_hash and supplied_payload_hash != payload_hash:
+                    raise ValueError("payload_hash conflict")
+                payload_json = self._relay_canonical_json(raw)
+                existing = conn.execute(
+                    """SELECT observation_id, conversation_id, conversation_seq, payload_hash
+                       FROM conversation_observations
+                       WHERE observation_id=? OR (conversation_id=? AND conversation_seq=?)
+                       UNION ALL
+                       SELECT observation_id, conversation_id, conversation_seq, payload_hash
+                       FROM conversation_observation_tombstones
+                       WHERE observation_id=? OR (conversation_id=? AND conversation_seq=?)
+                       LIMIT 1""",
+                    (
+                        observation_id, conversation_id, conversation_seq,
+                        observation_id, conversation_id, conversation_seq,
+                    ),
+                ).fetchone()
+                if existing is not None:
+                    if (existing["observation_id"] != observation_id
+                            or existing["conversation_id"] != conversation_id
+                            or int(existing["conversation_seq"]) != conversation_seq
+                            or existing["payload_hash"] != payload_hash):
+                        raise ValueError("observation identity/hash conflict")
+                    items.append({"observation_id": observation_id, "status": "duplicate"})
+                    highest = max(highest, conversation_seq)
+                    continue
+                conn.execute(
+                    """INSERT INTO conversation_observations
+                    (observation_id, conversation_id, accept_seq, conversation_seq, occurred_at, event_id,
+                     platform_message_id, accepted_at, verified_actor_json, addressing_json,
+                     reply_context_json, content_json, media_json, payload_json, payload_hash, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        observation_id, conversation_id, accept_seq, conversation_seq, raw.get("occurred_at"),
+                        raw.get("event_id"), raw.get("platform_message_id"), raw.get("accepted_at"),
+                        self._relay_canonical_json(actor),
+                        self._relay_canonical_json(raw.get("addressing")),
+                        self._relay_canonical_json(raw.get("reply_context")),
+                        self._relay_canonical_json(raw.get("content")),
+                        self._relay_canonical_json(raw.get("media")), payload_json, payload_hash, now,
+                    ),
+                )
+                items.append({"observation_id": observation_id, "status": "committed"})
+                highest = max(highest, conversation_seq)
+
+            row = conn.execute(
+                "SELECT durable_through_conversation_seq, highest_seen_conversation_seq FROM observation_cursors WHERE conversation_id = ?",
+                (conversation_id,),
+            ).fetchone()
+            durable = int(row["durable_through_conversation_seq"]) if row else 0
+            highest = max(highest, int(row["highest_seen_conversation_seq"]) if row else 0)
+            while conn.execute(
+                "SELECT 1 FROM conversation_observations WHERE conversation_id = ? AND conversation_seq = ?",
+                (conversation_id, durable + 1),
+            ).fetchone() is not None:
+                durable += 1
+            conn.execute(
+                """INSERT INTO observation_cursors
+                   (conversation_id, durable_through_conversation_seq, highest_seen_conversation_seq, updated_at)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(conversation_id) DO UPDATE SET
+                     durable_through_conversation_seq=excluded.durable_through_conversation_seq,
+                     highest_seen_conversation_seq=MAX(observation_cursors.highest_seen_conversation_seq, excluded.highest_seen_conversation_seq),
+                     updated_at=excluded.updated_at""",
+                (conversation_id, durable, highest, now),
+            )
+            gaps = [] if highest <= durable else list(range(durable + 1, min(highest, durable + 128) + 1))
+            present = {r[0] for r in conn.execute(
+                "SELECT conversation_seq FROM conversation_observations WHERE conversation_id=? AND conversation_seq>? AND conversation_seq<=?",
+                (conversation_id, durable, min(highest, durable + 128)),
+            ).fetchall()}
+            gaps = [seq for seq in gaps if seq not in present]
+            self._maybe_prune_relay_v2_retention(conn, now)
+            return {"durable_through_conversation_seq": durable, "highest_seen_conversation_seq": highest,
+                    "items": items, "gaps": gaps}
+
+        return self._execute_write(_do)
+
+    def observation_projection(
+        self, conversation_id: str, *, through_seq: int, exclude_observation_id: Optional[str] = None,
+        limit: int = 40,
+    ) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT payload_json FROM conversation_observations
+                   WHERE conversation_id=? AND conversation_seq<=? AND observation_id<>COALESCE(?, '')
+                   ORDER BY conversation_seq DESC LIMIT ?""",
+                (conversation_id, int(through_seq), exclude_observation_id, max(1, min(int(limit), 200))),
+            ).fetchall()
+        return [json.loads(r["payload_json"]) for r in reversed(rows)]
+
+    def get_conversation_observation(self, observation_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload_json FROM conversation_observations WHERE observation_id=?",
+                (observation_id,),
+            ).fetchone()
+        return json.loads(row["payload_json"]) if row is not None else None
+
+    def admit_relay_invocation(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        invocation_id = str(request.get("invocation_id") or "").strip()
+        conversation_id = str(request.get("conversation_id") or "").strip()
+        if not invocation_id or not conversation_id:
+            raise ValueError("invocation_id and conversation_id are required")
+        request_for_hash = {k: v for k, v in request.items() if k not in {"request_id", "type"}}
+        request_hash = self._relay_hash(request_for_hash)
+        required = int(request.get("required_context_seq") or 0)
+
+        def _do(conn):
+            existing = conn.execute(
+                "SELECT request_hash, state, result_json, proposal_id FROM relay_invocations WHERE invocation_id=?",
+                (invocation_id,),
+            ).fetchone()
+            if existing is not None:
+                if existing["request_hash"] != request_hash:
+                    return {"status": "conflict", "state": existing["state"]}
+                return {"status": "duplicate", "state": existing["state"],
+                        "result": json.loads(existing["result_json"]) if existing["result_json"] else None,
+                        "proposal_id": existing["proposal_id"]}
+            cursor = conn.execute(
+                "SELECT durable_through_conversation_seq FROM observation_cursors WHERE conversation_id=?",
+                (conversation_id,),
+            ).fetchone()
+            durable = int(cursor["durable_through_conversation_seq"]) if cursor else 0
+            if durable < required:
+                return {"status": "context_not_ready", "durable_through_conversation_seq": durable}
+            current_id = request.get("current_observation_id")
+            current_hash = str(request.get("current_payload_hash") or "")
+            if not current_hash:
+                return {"status": "conflict", "error": "current_payload_hash_required"}
+            current = conn.execute(
+                "SELECT payload_hash, payload_json, conversation_seq FROM conversation_observations WHERE observation_id=? AND conversation_id=?",
+                (current_id, conversation_id),
+            ).fetchone()
+            if current is None or current["payload_hash"] != current_hash or int(current["conversation_seq"]) != required:
+                return {"status": "conflict", "error": "current_observation_mismatch"}
+            now = time.time()
+            actor = json.loads(current["payload_json"]).get("verified_actor") or {}
+            conn.execute(
+                """INSERT INTO relay_invocations
+                   (invocation_id, conversation_id, current_observation_id, current_payload_hash,
+                    required_context_seq, trigger_kind, require_visible_reply, agent_session_json,
+                    verified_actor_json, request_hash, state, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admitted', ?, ?)""",
+                (invocation_id, conversation_id, current_id, current_hash, required,
+                 request.get("trigger_kind") or "explicit", 1 if request.get("require_visible_reply") else 0,
+                 self._relay_canonical_json(request.get("agent_session")),
+                 self._relay_canonical_json(actor), request_hash, now, now),
+            )
+            return {"status": "admitted", "durable_through_conversation_seq": durable}
+
+        return self._execute_write(_do)
+
+    def commit_relay_proposal(
+        self,
+        invocation_id: str,
+        proposal: Dict[str, Any],
+        *,
+        dispatch_token: Optional[str] = None,
+        dispatch_generation: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Stage exactly one terminal proposal under the active dispatch fence.
+
+        A byte-identical already-staged proposal may be replayed without the
+        original task-local claim (the reconnect recovery path).  Creating a
+        new proposal, however, is a CAS over ``running + token + generation``;
+        a stale task can therefore neither replace nor append another terminal
+        result after its lease has been reclaimed.
+        """
+        proposal_id = str(proposal.get("proposal_id") or "").strip()
+        if not proposal_id:
+            raise ValueError("proposal_id is required")
+        proposal_invocation_id = str(proposal.get("invocation_id") or "").strip()
+        if proposal_invocation_id != invocation_id:
+            return {"status": "conflict", "error": "proposal_invocation_mismatch"}
+        payload_hash = str(proposal.get("result_hash") or "").strip()
+        if not payload_hash:
+            return {"status": "conflict", "error": "result_hash_required"}
+        expected_hash = self._relay_hash({k: v for k, v in proposal.items() if k != "result_hash"})
+        if payload_hash != expected_hash:
+            return {"status": "conflict", "error": "result_hash_conflict"}
+        payload_json = self._relay_canonical_json(proposal)
+        def _do(conn):
+            existing = conn.execute(
+                """SELECT invocation_id, payload_hash, state, receipt_json
+                   FROM relay_proposals WHERE proposal_id=?""",
+                (proposal_id,),
+            ).fetchone()
+            if existing is not None:
+                if existing["invocation_id"] != invocation_id or existing["payload_hash"] != payload_hash:
+                    return {"status": "conflict", "error": "proposal_identity_conflict"}
+                current = conn.execute(
+                    "SELECT proposal_id, result_hash FROM relay_invocations WHERE invocation_id=?",
+                    (invocation_id,),
+                ).fetchone()
+                if current is None or current["proposal_id"] != proposal_id or current["result_hash"] != payload_hash:
+                    return {"status": "conflict", "error": "proposal_not_current"}
+                return {"status": "duplicate", "state": existing["state"],
+                        "receipt": json.loads(existing["receipt_json"]) if existing["receipt_json"] else None}
+            try:
+                generation = int(dispatch_generation or 0)
+            except (TypeError, ValueError):
+                generation = 0
+            token = str(dispatch_token or "")
+            if not token or generation <= 0:
+                return {"status": "fenced", "error": "dispatch_claim_required"}
+            invocation = conn.execute(
+                """SELECT state, dispatch_token, dispatch_generation, proposal_id, result_hash
+                   FROM relay_invocations WHERE invocation_id=?""",
+                (invocation_id,),
+            ).fetchone()
+            if invocation is None:
+                return {"status": "not_found"}
+            if (
+                invocation["state"] != "running"
+                or str(invocation["dispatch_token"] or "") != token
+                or int(invocation["dispatch_generation"] or 0) != generation
+            ):
+                return {"status": "fenced", "error": "dispatch_claim_lost"}
+            if invocation["proposal_id"] or invocation["result_hash"]:
+                return {"status": "conflict", "error": "terminal_proposal_already_selected"}
+            now = time.time()
+            conn.execute(
+                """INSERT INTO relay_proposals
+                   (proposal_id, invocation_id, payload_hash, payload_json, state,
+                    dispatch_token, dispatch_generation, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)""",
+                (proposal_id, invocation_id, payload_hash, payload_json, token, generation, now, now),
+            )
+            updated = conn.execute(
+                """UPDATE relay_invocations
+                   SET proposal_id=?, result_json=?, result_hash=?, state='proposal_pending', updated_at=?
+                   WHERE invocation_id=? AND state='running' AND dispatch_token=?
+                     AND dispatch_generation=? AND proposal_id IS NULL AND result_hash IS NULL""",
+                (proposal_id, payload_json, payload_hash, now, invocation_id, token, generation),
+            ).rowcount
+            if not updated:
+                conn.execute("DELETE FROM relay_proposals WHERE proposal_id=?", (proposal_id,))
+                return {"status": "fenced", "error": "dispatch_claim_lost"}
+            self._maybe_prune_relay_v2_retention(conn, now)
+            return {"status": "committed", "state": "pending"}
+        return self._execute_write(_do)
+
+    def claim_relay_invocation(
+        self,
+        invocation_id: str,
+        *,
+        dispatch_owner: str,
+        lease_seconds: float = 300.0,
+        owner_is_definitely_dead: Optional[Callable[[str], bool]] = None,
+    ) -> Dict[str, Any]:
+        """CAS-claim an invocation.
+
+        A different owner must respect an unexpired lease.  It may bypass that
+        wait only when the caller can *reliably* prove the recorded process is
+        dead (PID + boot/start identity on Linux); an unknown liveness result is
+        conservative and waits for expiry.
+        """
+        if not dispatch_owner:
+            raise ValueError("dispatch_owner is required")
+        def _do(conn):
+            now = time.time()
+            row = conn.execute(
+                """SELECT state, dispatch_lease_until, dispatch_owner,
+                          dispatch_token, dispatch_generation
+                   FROM relay_invocations WHERE invocation_id=?""",
+                (invocation_id,),
+            ).fetchone()
+            if row is None:
+                return {"status": "not_found"}
+            current_owner = str(row["dispatch_owner"] or "")
+            expired = float(row["dispatch_lease_until"] or 0) <= now
+            proven_dead = False
+            if (
+                row["state"] == "running"
+                and current_owner
+                and current_owner != dispatch_owner
+                and not expired
+                and owner_is_definitely_dead is not None
+            ):
+                try:
+                    proven_dead = bool(owner_is_definitely_dead(current_owner))
+                except Exception:
+                    proven_dead = False
+            reclaimable = row["state"] == "admitted" or (
+                row["state"] == "running" and (expired or proven_dead)
+            )
+            if not reclaimable:
+                return {"status": "duplicate", "state": row["state"],
+                        "retry_after": max(0.0, float(row["dispatch_lease_until"] or 0) - now),
+                        "owned_by_requester": bool(
+                            current_owner and current_owner == dispatch_owner
+                        )}
+            token = uuid.uuid4().hex
+            generation = int(row["dispatch_generation"] or 0) + 1
+            updated = conn.execute(
+                """UPDATE relay_invocations
+                   SET state='running', dispatch_lease_until=?, dispatch_token=?, dispatch_owner=?,
+                       dispatch_generation=?, dispatch_attempts=dispatch_attempts+1, updated_at=?
+                   WHERE invocation_id=? AND state=?
+                     AND COALESCE(dispatch_token,'')=? AND dispatch_generation=?""",
+                (now + max(30.0, float(lease_seconds)), token, dispatch_owner, generation, now,
+                 invocation_id, row["state"], str(row["dispatch_token"] or ""),
+                 int(row["dispatch_generation"] or 0)),
+            ).rowcount
+            return {"status": "claimed" if updated else "duplicate", "state": "running",
+                    "dispatch_token": token if updated else None,
+                    "dispatch_generation": generation if updated else None}
+        return self._execute_write(_do)
+
+    def renew_relay_invocation_claim(
+        self,
+        invocation_id: str,
+        dispatch_token: str,
+        dispatch_generation: int,
+        *,
+        lease_seconds: float = 300.0,
+    ) -> str:
+        """Renew a claim, or distinguish a staged terminal from lost ownership."""
+        def _do(conn):
+            now = time.time()
+            updated = conn.execute(
+                """UPDATE relay_invocations SET dispatch_lease_until=?, updated_at=?
+                   WHERE invocation_id=? AND state='running' AND dispatch_token=?
+                     AND dispatch_generation=?""",
+                (now + max(30.0, float(lease_seconds)), now, invocation_id,
+                 dispatch_token, int(dispatch_generation)),
+            ).rowcount
+            if updated:
+                return "renewed"
+            row = conn.execute(
+                """SELECT state, dispatch_token, dispatch_generation
+                   FROM relay_invocations WHERE invocation_id=?""",
+                (invocation_id,),
+            ).fetchone()
+            if (
+                row is not None
+                and row["state"] in {"proposal_pending", "completed"}
+                and str(row["dispatch_token"] or "") == dispatch_token
+                and int(row["dispatch_generation"] or 0) == int(dispatch_generation)
+            ):
+                return "terminal"
+            return "lost"
+        return self._execute_write(_do)
+
+    def release_relay_invocation_claim(
+        self,
+        invocation_id: str,
+        dispatch_token: str,
+        dispatch_generation: int,
+        error: str,
+    ) -> bool:
+        def _do(conn):
+            return bool(conn.execute(
+                """UPDATE relay_invocations
+                   SET state='admitted', dispatch_lease_until=NULL, dispatch_token=NULL,
+                       dispatch_owner=NULL, error=?, updated_at=?
+                   WHERE invocation_id=? AND state='running' AND dispatch_token=?
+                     AND dispatch_generation=?""",
+                (str(error)[:2000], time.time(), invocation_id, dispatch_token,
+                 int(dispatch_generation)),
+            ).rowcount)
+        return self._execute_write(_do)
+
+    def get_relay_invocation_status(self, invocation_id: str) -> Dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute(
+                """SELECT state, result_json, result_hash, proposal_id, error,
+                          dispatch_lease_until, dispatch_generation, dispatch_attempts
+                   FROM relay_invocations WHERE invocation_id=?""",
+                (invocation_id,),
+            ).fetchone()
+        if row is None:
+            return {"status": "not_found"}
+        return {
+            "status": row["state"],
+            "result": json.loads(row["result_json"]) if row["result_json"] else None,
+            "result_hash": row["result_hash"],
+            "proposal_id": row["proposal_id"],
+            "error": row["error"],
+            "dispatch_lease_until": row["dispatch_lease_until"],
+            "dispatch_generation": row["dispatch_generation"],
+            "dispatch_attempts": row["dispatch_attempts"],
+        }
+
+    def record_relay_proposal_receipt(self, proposal_id: str, receipt: Dict[str, Any]) -> Dict[str, Any]:
+        def _do(conn):
+            now = time.time()
+            row = conn.execute(
+                """SELECT invocation_id, payload_hash, state, receipt_json
+                   FROM relay_proposals WHERE proposal_id=?""",
+                (proposal_id,),
+            ).fetchone()
+            if row is None:
+                return {"status": "not_found"}
+            if (
+                str(receipt.get("proposal_id") or "") != proposal_id
+                or str(receipt.get("invocation_id") or "") != str(row["invocation_id"])
+                or str(receipt.get("result_hash") or "") != str(row["payload_hash"])
+            ):
+                return {"status": "conflict", "error": "receipt_identity_conflict"}
+            receipt_json = self._relay_canonical_json(receipt)
+            if row["receipt_json"]:
+                if row["receipt_json"] != receipt_json:
+                    return {"status": "conflict"}
+                return {"status": "duplicate", "receipt": json.loads(row["receipt_json"])}
+            updated = conn.execute(
+                """UPDATE relay_invocations SET state='completed', updated_at=?
+                   WHERE invocation_id=? AND state='proposal_pending'
+                     AND proposal_id=? AND result_hash=?""",
+                (now, row["invocation_id"], proposal_id, row["payload_hash"]),
+            ).rowcount
+            if not updated:
+                return {"status": "conflict", "error": "receipt_proposal_not_current"}
+            conn.execute(
+                "UPDATE relay_proposals SET state='committed', receipt_json=?, updated_at=? WHERE proposal_id=?",
+                (receipt_json, now, proposal_id),
+            )
+            self._maybe_prune_relay_v2_retention(conn, now)
+            return {"status": "committed", "receipt": receipt}
+        return self._execute_write(_do)
+
+    def get_relay_proposal_status(self, proposal_id: str) -> Dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT state, receipt_json FROM relay_proposals WHERE proposal_id=?", (proposal_id,)
+            ).fetchone()
+        if row is None:
+            return {"status": "not_found", "receipt": None}
+        return {"status": row["state"],
+                "receipt": json.loads(row["receipt_json"]) if row["receipt_json"] else None}
 
     def _insert_message_rows(self, conn, session_id: str, messages: List[Dict[str, Any]]) -> tuple[int, int]:
         """Insert *messages* as fresh active rows for *session_id*.

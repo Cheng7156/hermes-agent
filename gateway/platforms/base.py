@@ -1807,6 +1807,12 @@ class MessageEvent:
     # from ``text`` so the sender-prefix logic in run.py can operate on the
     # trigger message alone, then prepend this context afterward.
     channel_context: Optional[str] = None
+
+    # Clean durable-transcript text when ``text`` is an API-only variant.
+    # Relay observation V2 persists the connector-verified current identity
+    # envelope + current message here while keeping recent observations
+    # ephemeral. Other adapters leave it unset.
+    transcript_text: Optional[str] = None
     
     # Internal flag — set for synthetic events (e.g. background process
     # completion notifications) that must bypass user authorization checks.
@@ -4984,6 +4990,8 @@ class BasePlatformAdapter(ABC):
 
     async def _process_message_background(self, event: MessageEvent, session_key: str) -> None:
         """Background task that actually processes the message."""
+        relay_completion = getattr(event, "_relay_processing_completion", None)
+        relay_outcome = ProcessingOutcome.FAILURE
         # Track delivery outcomes for the processing-complete hook
         delivery_attempted = False
         delivery_succeeded = False
@@ -5395,6 +5403,9 @@ class BasePlatformAdapter(ABC):
 
             # Determine overall success for the processing hook
             processing_ok = delivery_succeeded if delivery_attempted else not bool(response)
+            relay_outcome = (
+                ProcessingOutcome.SUCCESS if processing_ok else ProcessingOutcome.FAILURE
+            )
             await self._run_processing_hook(
                 "on_processing_complete",
                 event,
@@ -5450,9 +5461,11 @@ class BasePlatformAdapter(ABC):
             outcome = ProcessingOutcome.CANCELLED
             if current_task is None or current_task not in self._expected_cancelled_tasks:
                 outcome = ProcessingOutcome.FAILURE
+            relay_outcome = outcome
             await self._run_processing_hook("on_processing_complete", event, outcome)
             raise
         except Exception as e:
+            relay_outcome = ProcessingOutcome.FAILURE
             await self._run_processing_hook("on_processing_complete", event, ProcessingOutcome.FAILURE)
             logger.error("[%s] Error handling message: %s", self.name, e, exc_info=True)
             # Send the error to the user so they aren't left with radio silence
@@ -5591,6 +5604,8 @@ class BasePlatformAdapter(ABC):
                 current_task = asyncio.current_task()
                 if current_task is not None and self._session_tasks.get(session_key) is current_task:
                     self._cleanup_finished_session_task(session_key, interrupt_event)
+            if relay_completion is not None and not relay_completion.done():
+                relay_completion.set_result(relay_outcome)
     
     def _cleanup_finished_session_task(
         self, session_key: str, interrupt_event: Optional[asyncio.Event]

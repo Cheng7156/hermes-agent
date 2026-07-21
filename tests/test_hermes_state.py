@@ -6350,3 +6350,296 @@ class TestLoneSurrogatePersistence:
         db.create_session("s1", source="cli")
         assert db.set_session_title("s1", "title \ud835 bad") is True
         assert db.get_session("s1")["title"] == "title \ufffd bad"
+def test_relay_observation_v2_golden_hash_and_idempotency(tmp_path):
+    from hermes_state import SessionDB
+
+    db = SessionDB(tmp_path / "relay-v2.db")
+    observation = {
+        "accept_seq": 42,
+        "accepted_at": "2026-07-21T12:34:57Z",
+        "addressing": {"mention_target_ids": ["wxid_机器人乙"], "others": True, "quoted_self": False, "self": False},
+        "content": {"text": "@机器人乙 给主人看看，这不是在叫 Hermes 的主人。", "type": "text"},
+        "conversation_id": "wechat:group:room_测试",
+        "conversation_seq": 7,
+        "event_id": "event_wechat_9001",
+        "media": [],
+        "observation_id": "obs_v1:fixture_001",
+        "occurred_at": "2026-07-21T12:34:56Z",
+        "platform_message_id": "9001",
+        "reply_context": {"actor_id": None, "message_id": None, "text": None},
+        "verified_actor": {
+            "actor_id": "wxid_机器人甲", "actor_kind": "bot", "display_name": "机器人甲",
+            "identity_epoch": "owner:wxid_owner:v3", "role": "participant_not_owner",
+            "verified_by": "golem_wechat_protocol",
+        },
+    }
+    payload_hash = db._relay_hash(observation)
+    assert payload_hash == "8d85de7c5b226cb9e0717cb6de3551a3c632d24c6731018af0397ad8a2da1ea4"
+    observation["payload_hash"] = payload_hash
+    batch = {
+        "conversation_id": observation["conversation_id"],
+        "first_conversation_seq": 7,
+        "last_conversation_seq": 7,
+        "payload_hashes": [payload_hash],
+    }
+    batch_hash = db._relay_hash(batch)
+    assert batch_hash == "8f934d2c0c845c41a77e3988cd34864622fd544d6d0020a7c9041ddbd66e976c"
+    first = db.commit_observation_batch(observation["conversation_id"], [observation], batch_hash=batch_hash)
+    second = db.commit_observation_batch(observation["conversation_id"], [observation], batch_hash=batch_hash)
+    assert first["durable_through_conversation_seq"] == 0
+    assert first["highest_seen_conversation_seq"] == 7
+    assert second["items"] == [{"observation_id": observation["observation_id"], "status": "duplicate"}]
+
+
+def test_relay_invocation_request_id_retry_is_duplicate(tmp_path):
+    from hermes_state import SessionDB
+
+    db = SessionDB(tmp_path / "relay-invoke.db")
+    observation = {
+        "observation_id": "o1", "conversation_id": "c1", "accept_seq": 99, "conversation_seq": 1,
+        "event_id": "e1", "platform_message_id": "m1", "occurred_at": "2026-07-21T00:00:00Z",
+        "accepted_at": "2026-07-21T00:00:01Z", "addressing": {}, "reply_context": {},
+        "content": {"type": "text", "text": "hello"}, "media": [],
+        "verified_actor": {"actor_id": "u1", "display_name": "U", "role": "owner_of_this_agent",
+                           "actor_kind": "human", "verified_by": "golem", "identity_epoch": "1"},
+    }
+    observation["payload_hash"] = db._relay_hash(observation)
+    batch = {"conversation_id": "c1", "first_conversation_seq": 1, "last_conversation_seq": 1,
+             "payload_hashes": [observation["payload_hash"]]}
+    db.commit_observation_batch("c1", [observation], batch_hash=db._relay_hash(batch))
+    request = {"type": "invoke_observation_v1", "request_id": "r1", "invocation_id": "i1",
+               "conversation_id": "c1", "current_observation_id": "o1",
+               "current_payload_hash": observation["payload_hash"], "required_context_seq": 1,
+               "trigger_kind": "explicit", "require_visible_reply": True, "agent_session": {}}
+    assert db.admit_relay_invocation(request)["status"] == "admitted"
+    request["request_id"] = "r2"
+    assert db.admit_relay_invocation(request)["status"] == "duplicate"
+    claim = db.claim_relay_invocation("i1", dispatch_owner="gateway-process-a", lease_seconds=60)
+    assert claim["status"] == "claimed"
+    assert db.claim_relay_invocation(
+        "i1", dispatch_owner="gateway-process-a", lease_seconds=60
+    )["status"] == "duplicate"
+    # A different process may not steal a still-valid lease merely because it
+    # has a different opaque owner id.
+    reclaimed = db.claim_relay_invocation(
+        "i1", dispatch_owner="gateway-process-b", lease_seconds=60
+    )
+    assert reclaimed["status"] == "duplicate"
+    assert reclaimed["owned_by_requester"] is False
+    same_owner = db.claim_relay_invocation(
+        "i1", dispatch_owner="gateway-process-a", lease_seconds=60
+    )
+    assert same_owner["status"] == "duplicate"
+    assert same_owner["owned_by_requester"] is True
+    reclaimed = db.claim_relay_invocation(
+        "i1",
+        dispatch_owner="gateway-process-b",
+        lease_seconds=60,
+        owner_is_definitely_dead=lambda owner: owner == "gateway-process-a",
+    )
+    assert reclaimed["status"] == "claimed"
+    assert reclaimed["dispatch_generation"] == claim["dispatch_generation"] + 1
+    assert db.renew_relay_invocation_claim(
+        "i1", claim["dispatch_token"], claim["dispatch_generation"], lease_seconds=60
+    ) == "lost"
+    assert db.renew_relay_invocation_claim(
+        "i1", reclaimed["dispatch_token"], reclaimed["dispatch_generation"], lease_seconds=60
+    ) == "renewed"
+    assert db.release_relay_invocation_claim(
+        "i1", reclaimed["dispatch_token"], reclaimed["dispatch_generation"], "test retry"
+    )
+
+
+def test_relay_proposal_is_idempotent_and_receipt_immutable(tmp_path):
+    from hermes_state import SessionDB
+
+    db = SessionDB(tmp_path / "relay-proposal.db")
+    now = 1.0
+    db._execute_write(lambda conn: conn.execute(
+        """INSERT INTO relay_invocations
+           (invocation_id, conversation_id, required_context_seq, request_hash, state,
+            dispatch_token, dispatch_owner, dispatch_generation, created_at, updated_at)
+           VALUES ('i1', 'c1', 0, 'h1', 'running', 'lease-1', 'owner-1', 1, ?, ?)""",
+        (now, now),
+    ))
+    proposal = {
+        "op": "commit_run_result_v1", "invocation_id": "i1", "proposal_id": "p1",
+        "result_kind": "visible_reply", "content": "hello", "effects": [],
+    }
+    proposal["result_hash"] = db._relay_hash(proposal)
+    assert db.commit_relay_proposal(
+        "i1", proposal, dispatch_token="lease-1", dispatch_generation=1
+    )["status"] == "committed"
+    assert db.commit_relay_proposal("i1", proposal)["status"] == "duplicate"
+    assert db.renew_relay_invocation_claim("i1", "lease-1", 1) == "terminal"
+    second = dict(proposal, proposal_id="p2")
+    second["result_hash"] = db._relay_hash({k: v for k, v in second.items() if k != "result_hash"})
+    assert db.commit_relay_proposal(
+        "i1", second, dispatch_token="lease-1", dispatch_generation=1
+    )["status"] == "fenced"
+    receipt = {
+        "success": True, "proposal_id": "p1", "invocation_id": "i1",
+        "result_hash": proposal["result_hash"], "disposition": "committed",
+    }
+    assert db.record_relay_proposal_receipt("p1", receipt)["status"] == "committed"
+    assert db.record_relay_proposal_receipt("p1", receipt)["status"] == "duplicate"
+    changed = dict(receipt, result_hash="wrong")
+    assert db.record_relay_proposal_receipt("p1", changed)["status"] == "conflict"
+
+
+def test_relay_terminal_proposal_rejects_stale_generation_and_receipt_cross_wiring(tmp_path):
+    from hermes_state import SessionDB
+
+    db = SessionDB(tmp_path / "relay-fence.db")
+    now = 1.0
+    db._execute_write(lambda conn: conn.execute(
+        """INSERT INTO relay_invocations
+           (invocation_id, conversation_id, required_context_seq, request_hash, state,
+            dispatch_token, dispatch_owner, dispatch_generation, created_at, updated_at)
+           VALUES ('i1', 'c1', 0, 'h1', 'running', 'new-token', 'owner-2', 2, ?, ?)""",
+        (now, now),
+    ))
+    proposal = {
+        "op": "commit_run_result_v1", "invocation_id": "i1", "proposal_id": "p1",
+        "result_kind": "observe", "content": None, "effects": [],
+    }
+    proposal["result_hash"] = db._relay_hash(proposal)
+    assert db.commit_relay_proposal(
+        "i1", proposal, dispatch_token="old-token", dispatch_generation=1
+    )["status"] == "fenced"
+    assert db.commit_relay_proposal(
+        "i1", proposal, dispatch_token="new-token", dispatch_generation=2
+    )["status"] == "committed"
+
+    good = {
+        "success": True, "proposal_id": "p1", "invocation_id": "i1",
+        "result_hash": proposal["result_hash"], "disposition": "committed",
+    }
+    for changed in (
+        dict(good, proposal_id="other"),
+        dict(good, invocation_id="other"),
+        dict(good, result_hash="other"),
+    ):
+        assert db.record_relay_proposal_receipt("p1", changed)["status"] == "conflict"
+    assert db.record_relay_proposal_receipt("p1", good)["status"] == "committed"
+
+
+def test_relay_v2_retention_prunes_only_completed_prefix_and_keeps_active_context(tmp_path):
+    from hermes_state import SessionDB
+
+    db = SessionDB(tmp_path / "relay-retention.db")
+    db._RELAY_V2_RETENTION_SECONDS = 10
+    db._RELAY_V2_RETENTION_INTERVAL_SECONDS = 0
+
+    def observation(conversation_id, seq):
+        item = {
+            "observation_id": f"{conversation_id}-o{seq}",
+            "conversation_id": conversation_id,
+            "accept_seq": seq,
+            "conversation_seq": seq,
+            "event_id": f"e-{conversation_id}-{seq}",
+            "platform_message_id": f"m-{conversation_id}-{seq}",
+            "occurred_at": "2026-07-21T00:00:00Z",
+            "accepted_at": "2026-07-21T00:00:01Z",
+            "addressing": {}, "reply_context": {},
+            "content": {"type": "text", "text": f"message {seq}"}, "media": [],
+            "verified_actor": {
+                "actor_id": "u1", "display_name": "U", "role": "owner_of_this_agent",
+                "actor_kind": "human", "verified_by": "golem", "identity_epoch": "1",
+            },
+        }
+        item["payload_hash"] = db._relay_hash(item)
+        return item
+
+    def commit(conversation_id, items):
+        envelope = {
+            "conversation_id": conversation_id,
+            "first_conversation_seq": min(i["conversation_seq"] for i in items),
+            "last_conversation_seq": max(i["conversation_seq"] for i in items),
+            "payload_hashes": [i["payload_hash"] for i in items],
+        }
+        return db.commit_observation_batch(
+            conversation_id, items, batch_hash=db._relay_hash(envelope)
+        )
+
+    commit("prune", [observation("prune", 1), observation("prune", 2)])
+    commit("active", [observation("active", 1), observation("active", 2)])
+    # Out-of-order suffix: durable remains zero, so this row is cursor-required.
+    commit("gap", [observation("gap", 2)])
+    old = time.time() - 100
+    db._execute_write(lambda conn: (
+        conn.execute("UPDATE conversation_observations SET created_at=?", (old,)),
+        conn.execute(
+            """INSERT INTO relay_invocations
+               (invocation_id, conversation_id, current_observation_id,
+                required_context_seq, request_hash, state, result_hash, proposal_id,
+                created_at, updated_at)
+               VALUES ('done-i', 'prune', 'prune-o1', 2, 'done-h', 'completed',
+                       'done-result', 'done-p', ?, ?)""",
+            (old, old),
+        ),
+        conn.execute(
+            """INSERT INTO relay_proposals
+               (proposal_id, invocation_id, payload_hash, payload_json, state,
+                receipt_json, created_at, updated_at)
+               VALUES ('done-p', 'done-i', 'done-result', '{}', 'committed',
+                       '{}', ?, ?)""",
+            (old, old),
+        ),
+        conn.execute(
+            """INSERT INTO relay_invocations
+               (invocation_id, conversation_id, current_observation_id,
+                required_context_seq, request_hash, state, dispatch_token,
+                dispatch_owner, dispatch_generation, created_at, updated_at)
+               VALUES ('active-i', 'active', 'active-o2', 2, 'active-h', 'running',
+                       'active-token', 'active-owner', 1, ?, ?)""",
+            (old, old),
+        ),
+    ))
+    db._relay_v2_last_retention_at = 0
+
+    commit("prune", [observation("prune", 3)])
+
+    with db._lock:
+        remaining_observations = {
+            row[0] for row in db._conn.execute(
+                "SELECT observation_id FROM conversation_observations"
+            ).fetchall()
+        }
+        remaining_invocations = {
+            row[0] for row in db._conn.execute(
+                "SELECT invocation_id FROM relay_invocations"
+            ).fetchall()
+        }
+        remaining_proposals = {
+            row[0] for row in db._conn.execute(
+                "SELECT proposal_id FROM relay_proposals"
+            ).fetchall()
+        }
+        tombstones = {
+            row[0] for row in db._conn.execute(
+                "SELECT observation_id FROM conversation_observation_tombstones"
+            ).fetchall()
+        }
+
+    assert "done-i" not in remaining_invocations
+    assert "done-p" not in remaining_proposals
+    assert "prune-o1" not in remaining_observations
+    assert "prune-o2" not in remaining_observations
+    assert "prune-o3" in remaining_observations  # durable cursor boundary
+    assert {"prune-o1", "prune-o2"} <= tombstones
+    assert {"active-o1", "active-o2"} <= remaining_observations
+    assert "active-i" in remaining_invocations
+    assert "gap-o2" in remaining_observations
+
+    replay = observation("prune", 1)
+    assert commit("prune", [replay])["items"] == [
+        {"observation_id": "prune-o1", "status": "duplicate"}
+    ]
+    changed = observation("prune", 1)
+    changed["content"]["text"] = "mutated old replay"
+    changed["payload_hash"] = db._relay_hash(
+        {k: v for k, v in changed.items() if k != "payload_hash"}
+    )
+    with pytest.raises(ValueError, match="identity/hash conflict"):
+        commit("prune", [changed])

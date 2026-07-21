@@ -23,10 +23,15 @@ import logging
 from typing import Any, Callable, Dict, Optional
 
 from gateway.config import Platform, PlatformConfig
-from gateway.platforms.base import BasePlatformAdapter, MessageEvent, SendResult
+from gateway.platforms.base import (
+    BasePlatformAdapter,
+    MessageEvent,
+    ProcessingOutcome,
+    SendResult,
+)
 from gateway.relay.descriptor import CapabilityDescriptor
 from gateway.relay.transport import RelayTransport
-from gateway.session import SessionSource
+from gateway.session import SessionSource, build_session_key
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +86,13 @@ class RelayAdapter(BasePlatformAdapter):
         # _capture_scope / send.
         self._platform_by_chat: Dict[str, str] = {}
         self.supports_code_blocks = descriptor.markdown_dialect not in ("", "plain")
+        # Observation V2 completes a run with one atomic durable proposal.
+        # Disable text streaming/edit delivery so a long final response reaches
+        # the transport once, intact; Golem may chunk only after commit.
+        self.REQUIRES_ATOMIC_TERMINAL_DELIVERY = descriptor.supports_observation_v2
+        self.SUPPORTS_MESSAGE_EDITING = bool(
+            descriptor.supports_edit and not self.REQUIRES_ATOMIC_TERMINAL_DELIVERY
+        )
         # Phase 7 Unit 7d-B: watches the transport for a terminal auth revocation
         # (a 4401 close after a successful handshake = the operator opted this
         # instance out of the relay). On revocation we surface a clean,
@@ -223,11 +235,44 @@ class RelayAdapter(BasePlatformAdapter):
         self.descriptor = descriptor
         self.MAX_MESSAGE_LENGTH = descriptor.max_message_length
         self.supports_code_blocks = descriptor.markdown_dialect not in ("", "plain")
+        self.REQUIRES_ATOMIC_TERMINAL_DELIVERY = descriptor.supports_observation_v2
+        self.SUPPORTS_MESSAGE_EDITING = bool(
+            descriptor.supports_edit and not self.REQUIRES_ATOMIC_TERMINAL_DELIVERY
+        )
 
     async def _on_inbound(self, event) -> None:
         """Bridge a connector-delivered MessageEvent into the normal adapter path."""
+        completion = None
+        if getattr(getattr(event, "source", None), "relay_invocation_id", None):
+            completion = asyncio.get_running_loop().create_future()
+            setattr(event, "_relay_processing_completion", completion)
         self._capture_scope(event)
-        await self.handle_message(event)
+        try:
+            await self.handle_message(event)
+            if completion is not None:
+                outcome = await completion
+                if outcome is not ProcessingOutcome.SUCCESS:
+                    raise RuntimeError(
+                        f"relay invocation processing ended with {getattr(outcome, 'value', outcome)}"
+                    )
+        except asyncio.CancelledError:
+            if completion is not None:
+                # Lease fencing cancels this bridge coroutine.  handle_message
+                # has already spawned the real agent task, so cancellation must
+                # cross that background boundary as well; otherwise a stale
+                # owner could keep using tools even though terminal commit CAS
+                # correctly rejects its eventual reply.
+                session_key = build_session_key(
+                    event.source,
+                    group_sessions_per_user=self.config.extra.get(
+                        "group_sessions_per_user", True
+                    ),
+                    thread_sessions_per_user=self.config.extra.get(
+                        "thread_sessions_per_user", False
+                    ),
+                )
+                await self.cancel_session_processing(session_key)
+            raise
 
     def _capture_scope(self, event) -> None:
         """Remember a chat_id's egress discriminator from an inbound event so our

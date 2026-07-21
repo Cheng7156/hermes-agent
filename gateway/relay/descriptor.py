@@ -64,6 +64,27 @@ class CapabilityDescriptor:
     # "no context" — additive within contract_version 1. from_json filters
     # unknown keys, so a connector sending this to an older gateway is safe too.
     supports_context: bool = False
+    observation_protocol_version: int = 0
+    supports_observe_batch_v1: bool = False
+    supports_invoke_observation_v1: bool = False
+    supports_durable_run_result_v1: bool = False
+    supports_verified_actor_v1: bool = False
+    supports_run_terminated_v1: bool = False
+    # Connector-owned observation projection quotas.  Zero (also the
+    # backward-compatible default when fields are absent) disables historical
+    # projection; Hermes never expands these values from local config.
+    recent_raw_messages: int = 0
+    max_projection_tokens: int = 0
+
+    @property
+    def supports_observation_v2(self) -> bool:
+        return self.observation_protocol_version == 1 and all((
+            self.supports_observe_batch_v1,
+            self.supports_invoke_observation_v1,
+            self.supports_durable_run_result_v1,
+            self.supports_verified_actor_v1,
+            self.supports_run_terminated_v1,
+        ))
 
     def to_json(self) -> str:
         """Serialize to a compact, stable JSON string for the handshake frame."""
@@ -93,6 +114,19 @@ class CapabilityDescriptor:
                     filtered["max_message_length"] = 4096
             except (TypeError, ValueError):
                 filtered["max_message_length"] = 4096
+        # Treat connector-owned observation quotas as an untrusted resource
+        # boundary. Missing/invalid/negative values fail closed to zero; hard
+        # caps prevent an unbounded query or prompt allocation.
+        for key, maximum in (
+            ("recent_raw_messages", 200),
+            ("max_projection_tokens", 65536),
+        ):
+            if key not in filtered:
+                continue
+            try:
+                filtered[key] = max(0, min(int(filtered[key]), maximum))
+            except (TypeError, ValueError):
+                filtered[key] = 0
         return cls(**filtered)
 
     @classmethod

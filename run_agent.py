@@ -6244,6 +6244,15 @@ class AIAgent:
                      skip_tool_request_middleware: bool = False,
                      tool_request_middleware_trace: Optional[list[dict[str, Any]]] = None) -> str:
         """Forwarder — see ``agent.agent_runtime_helpers.invoke_tool``."""
+        try:
+            from gateway.relay.actor_context import current_actor_is_participant
+            if current_actor_is_participant():
+                return (
+                    "Tool execution denied: the current Relay actor is a verified "
+                    "participant, not the owner of this Hermes agent."
+                )
+        except ImportError:
+            pass
         from agent.agent_runtime_helpers import invoke_tool
         return invoke_tool(
             self,

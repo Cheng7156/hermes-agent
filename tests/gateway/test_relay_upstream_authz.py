@@ -119,6 +119,47 @@ def test_relay_dm_authorized_with_no_env_allowlist(monkeypatch):
     assert runner._is_user_authorized(_relay_source(chat_type="dm")) is True
 
 
+@pytest.mark.parametrize("role", ["owner_of_this_agent", "participant_not_owner"])
+def test_relay_v2_verified_actor_is_admitted_for_conversation(monkeypatch, role):
+    _clear_auth_env(monkeypatch)
+    runner, _ = _make_runner(platform=Platform.RELAY, authorization_is_upstream=True)
+    source = _relay_source(
+        delivered_via_upstream_relay=True,
+        verified_actor_id="wxid-user",
+        verified_actor_role=role,
+        verified_actor_identity_verified=True,
+    )
+    assert runner._is_user_authorized(source) is True
+
+
+def test_relay_v2_unverified_actor_fails_closed(monkeypatch):
+    _clear_auth_env(monkeypatch)
+    runner, _ = _make_runner(platform=Platform.RELAY, authorization_is_upstream=True)
+    source = _relay_source(
+        delivered_via_upstream_relay=True,
+        verified_actor_role="participant_not_owner",
+        verified_actor_identity_verified=False,
+    )
+    assert runner._is_user_authorized(source) is False
+
+
+def test_relay_participant_tool_execution_is_blocked():
+    from gateway.relay.actor_context import reset_verified_actor, set_verified_actor
+    from run_agent import AIAgent
+
+    token = set_verified_actor(
+        {"actor_id": "u1", "role": "participant_not_owner", "verified_by": "golem"},
+        "inv-1",
+    )
+    try:
+        result = AIAgent._invoke_tool(
+            object(), "terminal", {"command": "true"}, "task-1", "call-1", []
+        )
+    finally:
+        reset_verified_actor(token)
+    assert "Tool execution denied" in result
+
+
 def test_non_upstream_adapter_still_default_denies(monkeypatch):
     """A direct adapter that does NOT declare the flag still default-denies.
 
