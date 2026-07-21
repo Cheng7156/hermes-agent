@@ -5771,6 +5771,49 @@ def test_gateway_session_peer_round_trip_and_recovery(db):
     assert recovered["id"] == "gw-session"
 
 
+def test_gateway_session_recovery_does_not_promote_a_different_key(db):
+    db.create_session(
+        "isolated-group-session",
+        "relay",
+        user_id="user-1",
+        session_key="agent:main:relay:group:room-1:user-1",
+        chat_id="room-1",
+        chat_type="group",
+    )
+    db.append_message("isolated-group-session", "user", "old isolated history")
+
+    recovered = db.find_latest_gateway_session_for_peer(
+        source="relay",
+        user_id="user-1",
+        session_key="agent:main:relay:group:room-1",
+        chat_id="room-1",
+        chat_type="group",
+    )
+
+    assert recovered is None
+
+
+def test_gateway_session_recovery_keeps_legacy_missing_key_fallback(db):
+    db.create_session(
+        "legacy-group-session",
+        "relay",
+        user_id="user-1",
+        chat_id="room-1",
+        chat_type="group",
+    )
+    db.append_message("legacy-group-session", "user", "legacy history")
+
+    recovered = db.find_latest_gateway_session_for_peer(
+        source="relay",
+        user_id="user-1",
+        session_key="agent:main:relay:group:room-1",
+        chat_id="room-1",
+        chat_type="group",
+    )
+
+    assert recovered["id"] == "legacy-group-session"
+
+
 def test_gateway_session_recovery_reopens_ws_orphan_reap_rows(db):
     """Rows wrongly ended by the TUI ws-orphan reaper must be recoverable (#63207)."""
     db.create_session(
@@ -6307,4 +6350,3 @@ class TestLoneSurrogatePersistence:
         db.create_session("s1", source="cli")
         assert db.set_session_title("s1", "title \ud835 bad") is True
         assert db.get_session("s1")["title"] == "title \ufffd bad"
-

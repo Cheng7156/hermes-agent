@@ -2332,15 +2332,18 @@ class SessionDB:
             if row is not None:
                 return dict(row)
 
-            # Conservative fallback for rows created by current code but with a
-            # temporarily-missing exact key: still require the complete peer
-            # tuple so we never cross chats/threads/users.
+            # Legacy fallback for rows that predate durable session keys. Never
+            # reuse a row that already carries a different key: that difference
+            # can be intentional (for example switching a group between
+            # per-user and shared sessions), and promoting it would leak stale
+            # history and its stored system prompt into the new routing scope.
             if chat_id is None or chat_type is None:
                 return None
             row = self._conn.execute(
                 """
                 SELECT * FROM sessions
                 WHERE source = ?
+                  AND COALESCE(session_key, '') = ''
                   AND COALESCE(user_id, '') = COALESCE(?, '')
                   AND COALESCE(chat_id, '') = COALESCE(?, '')
                   AND COALESCE(chat_type, '') = COALESCE(?, '')
