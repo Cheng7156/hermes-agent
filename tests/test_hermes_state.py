@@ -6487,6 +6487,63 @@ def test_relay_proposal_is_idempotent_and_receipt_immutable(tmp_path):
     assert db.record_relay_proposal_receipt("p1", changed)["status"] == "conflict"
 
 
+def test_relay_reconciliation_repairs_lost_golem_receipt(tmp_path):
+    from hermes_state import SessionDB
+
+    db = SessionDB(tmp_path / "relay-reconcile-receipt.db")
+    now = time.time()
+    db._execute_write(lambda conn: conn.execute(
+        """INSERT INTO relay_invocations
+           (invocation_id, conversation_id, required_context_seq, request_hash, state,
+            dispatch_token, dispatch_owner, dispatch_generation, created_at, updated_at)
+           VALUES ('i1', 'c1', 0, 'h1', 'running', 'lease-1', 'owner-1', 1, ?, ?)""",
+        (now, now),
+    ))
+    proposal = {
+        "op": "commit_run_result_v1", "invocation_id": "i1", "proposal_id": "p1",
+        "result_kind": "visible_reply", "content": "hello", "effects": [],
+    }
+    proposal["result_hash"] = db._relay_hash(proposal)
+    assert db.commit_relay_proposal(
+        "i1", proposal, dispatch_token="lease-1", dispatch_generation=1
+    )["status"] == "committed"
+
+    repaired = db.reconcile_golem_invocation_status("i1", {
+        "status": "succeeded", "run_id": "run-1", "proposal_id": "p1",
+        "result_hash": proposal["result_hash"], "outbox_ids": ["outbox-1"],
+    })
+    assert repaired["status"] == "repaired"
+    assert repaired["state"] == "completed"
+    status = db.get_relay_proposal_status("p1")
+    assert status["status"] == "committed"
+    assert status["receipt"]["message_id"] == "proposal-run-1"
+    assert status["receipt"]["outbox_ids"] == ["outbox-1"]
+
+
+def test_relay_reconciliation_terminates_failed_invocation(tmp_path):
+    from hermes_state import SessionDB
+
+    db = SessionDB(tmp_path / "relay-reconcile-failure.db")
+    now = time.time()
+    db._execute_write(lambda conn: conn.execute(
+        """INSERT INTO relay_invocations
+           (invocation_id, conversation_id, required_context_seq, request_hash, state,
+            created_at, updated_at)
+           VALUES ('i1', 'c1', 0, 'h1', 'admitted', ?, ?)""",
+        (now, now),
+    ))
+    repaired = db.reconcile_golem_invocation_status(
+        "i1", {"status": "failed", "error": "worker exhausted retries"}
+    )
+    assert repaired == {
+        "status": "repaired", "state": "terminated", "terminal_state": "failed"
+    }
+    status = db.get_relay_invocation_status("i1")
+    assert status["status"] == "terminated"
+    assert "worker exhausted retries" in status["error"]
+    assert db.list_relay_invocations_for_reconciliation() == []
+
+
 def test_required_observe_proposal_repair_is_exact_and_reclaimable(tmp_path):
     from hermes_state import SessionDB
 
@@ -6640,6 +6697,14 @@ def test_relay_v2_retention_prunes_only_completed_prefix_and_keeps_active_contex
             (old, old),
         ),
         conn.execute(
+            """INSERT INTO relay_invocations
+               (invocation_id, conversation_id, required_context_seq, request_hash,
+                state, error, created_at, updated_at)
+               VALUES ('terminated-i', 'prune', 0, 'terminated-h', 'terminated',
+                       'golem:cancelled', ?, ?)""",
+            (old, old),
+        ),
+        conn.execute(
             """INSERT INTO relay_proposals
                (proposal_id, invocation_id, payload_hash, payload_json, state,
                 receipt_json, created_at, updated_at)
@@ -6684,6 +6749,7 @@ def test_relay_v2_retention_prunes_only_completed_prefix_and_keeps_active_contex
         }
 
     assert "done-i" not in remaining_invocations
+    assert "terminated-i" not in remaining_invocations
     assert "done-p" not in remaining_proposals
     assert "prune-o1" not in remaining_observations
     assert "prune-o2" not in remaining_observations
@@ -6692,6 +6758,8 @@ def test_relay_v2_retention_prunes_only_completed_prefix_and_keeps_active_contex
     assert {"active-o1", "active-o2"} <= remaining_observations
     assert "active-i" in remaining_invocations
     assert "gap-o2" in remaining_observations
+    assert db.get_relay_invocation_status("done-i")["tombstone"] is True
+    assert db.get_relay_invocation_status("terminated-i")["status"] == "terminated"
 
     replay = observation("prune", 1)
     assert commit("prune", [replay])["items"] == [

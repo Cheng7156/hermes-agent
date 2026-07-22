@@ -980,6 +980,16 @@ CREATE TABLE IF NOT EXISTS relay_proposals (
     FOREIGN KEY (invocation_id) REFERENCES relay_invocations(invocation_id)
 );
 
+CREATE TABLE IF NOT EXISTS relay_invocation_tombstones (
+    invocation_id TEXT PRIMARY KEY,
+    request_hash TEXT NOT NULL,
+    terminal_state TEXT NOT NULL,
+    proposal_id TEXT,
+    result_hash TEXT,
+    error TEXT,
+    retired_at REAL NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_observations_conversation_seq
     ON conversation_observations(conversation_id, conversation_seq);
 CREATE INDEX IF NOT EXISTS idx_relay_invocations_conversation
@@ -990,6 +1000,8 @@ CREATE INDEX IF NOT EXISTS idx_relay_invocations_retention
     ON relay_invocations(state, updated_at);
 CREATE INDEX IF NOT EXISTS idx_relay_proposals_retention
     ON relay_proposals(state, updated_at);
+CREATE INDEX IF NOT EXISTS idx_relay_invocation_tombstones_retired
+    ON relay_invocation_tombstones(retired_at);
 CREATE INDEX IF NOT EXISTS idx_observations_retention
     ON conversation_observations(conversation_id, conversation_seq, created_at);
 CREATE INDEX IF NOT EXISTS idx_observation_tombstones_id
@@ -4406,22 +4418,51 @@ class SessionDB:
         self._relay_v2_last_retention_at = now
         cutoff = now - max(1.0, float(self._RELAY_V2_RETENTION_SECONDS))
         try:
+            conn.execute(
+                """INSERT OR IGNORE INTO relay_invocation_tombstones
+                   (invocation_id, request_hash, terminal_state, proposal_id,
+                    result_hash, error, retired_at)
+                   SELECT invocation_id, request_hash, state, proposal_id,
+                          result_hash, error, ?
+                   FROM relay_invocations
+                   WHERE state IN ('completed','terminated') AND updated_at<?
+                     AND (
+                       state='terminated' OR EXISTS (
+                         SELECT 1 FROM relay_proposals p
+                         WHERE p.invocation_id=relay_invocations.invocation_id
+                           AND p.state='committed' AND p.receipt_json IS NOT NULL
+                       )
+                     )""",
+                (now, cutoff),
+            )
             proposals = conn.execute(
                 """DELETE FROM relay_proposals
-                   WHERE state='committed' AND receipt_json IS NOT NULL AND updated_at<?
+                   WHERE updated_at<?
                      AND EXISTS (
                        SELECT 1 FROM relay_invocations i
                        WHERE i.invocation_id=relay_proposals.invocation_id
-                         AND i.state='completed' AND i.updated_at<?
+                         AND i.state IN ('completed','terminated') AND i.updated_at<?
+                     )
+                     AND EXISTS (
+                       SELECT 1 FROM relay_invocation_tombstones t
+                       WHERE t.invocation_id=relay_proposals.invocation_id
+                     )
+                     AND (
+                       (state='committed' AND receipt_json IS NOT NULL)
+                       OR state='terminated'
                      )""",
                 (cutoff, cutoff),
             ).rowcount
             invocations = conn.execute(
                 """DELETE FROM relay_invocations
-                   WHERE state='completed' AND updated_at<?
+                   WHERE state IN ('completed','terminated') AND updated_at<?
                      AND NOT EXISTS (
                        SELECT 1 FROM relay_proposals p
                        WHERE p.invocation_id=relay_invocations.invocation_id
+                     )
+                     AND EXISTS (
+                       SELECT 1 FROM relay_invocation_tombstones t
+                       WHERE t.invocation_id=relay_invocations.invocation_id
                      )""",
                 (cutoff,),
             ).rowcount
@@ -4444,7 +4485,7 @@ class SessionDB:
                      AND NOT EXISTS (
                        SELECT 1 FROM relay_invocations i
                        WHERE i.conversation_id=o.conversation_id
-                         AND i.state<>'completed'
+                         AND i.state NOT IN ('completed','terminated')
                          AND o.conversation_seq<=i.required_context_seq
                      )""",
                 (now, cutoff),
@@ -4464,7 +4505,7 @@ class SessionDB:
                      AND NOT EXISTS (
                        SELECT 1 FROM relay_invocations i
                        WHERE i.conversation_id=o.conversation_id
-                         AND i.state<>'completed'
+                         AND i.state NOT IN ('completed','terminated')
                          AND o.conversation_seq<=i.required_context_seq
                      )
                      AND EXISTS (
@@ -4652,6 +4693,21 @@ class SessionDB:
                 return {"status": "duplicate", "state": existing["state"],
                         "result": json.loads(existing["result_json"]) if existing["result_json"] else None,
                         "proposal_id": existing["proposal_id"]}
+            tombstone = conn.execute(
+                """SELECT request_hash, terminal_state, proposal_id, result_hash, error
+                   FROM relay_invocation_tombstones WHERE invocation_id=?""",
+                (invocation_id,),
+            ).fetchone()
+            if tombstone is not None:
+                if tombstone["request_hash"] != request_hash:
+                    return {"status": "conflict", "state": tombstone["terminal_state"]}
+                return {
+                    "status": "duplicate",
+                    "state": tombstone["terminal_state"],
+                    "proposal_id": tombstone["proposal_id"],
+                    "result_hash": tombstone["result_hash"],
+                    "error": tombstone["error"],
+                }
             cursor = conn.execute(
                 "SELECT durable_through_conversation_seq FROM observation_cursors WHERE conversation_id=?",
                 (conversation_id,),
@@ -4988,8 +5044,23 @@ class SessionDB:
                    FROM relay_invocations WHERE invocation_id=?""",
                 (invocation_id,),
             ).fetchone()
+            tombstone = None
+            if row is None:
+                tombstone = self._conn.execute(
+                    """SELECT terminal_state, proposal_id, result_hash, error
+                       FROM relay_invocation_tombstones WHERE invocation_id=?""",
+                    (invocation_id,),
+                ).fetchone()
         if row is None:
-            return {"status": "not_found"}
+            if tombstone is None:
+                return {"status": "not_found"}
+            return {
+                "status": tombstone["terminal_state"],
+                "proposal_id": tombstone["proposal_id"],
+                "result_hash": tombstone["result_hash"],
+                "error": tombstone["error"],
+                "tombstone": True,
+            }
         return {
             "status": row["state"],
             "result": json.loads(row["result_json"]) if row["result_json"] else None,
@@ -5000,6 +5071,115 @@ class SessionDB:
             "dispatch_generation": row["dispatch_generation"],
             "dispatch_attempts": row["dispatch_attempts"],
         }
+
+    def list_relay_invocations_for_reconciliation(self, limit: int = 256) -> List[str]:
+        limit = max(1, min(int(limit or 256), 2048))
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT invocation_id FROM relay_invocations
+                   WHERE state IN ('admitted','running','proposal_pending')
+                   ORDER BY updated_at ASC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        return [str(row["invocation_id"]) for row in rows]
+
+    def reconcile_golem_invocation_status(
+        self, invocation_id: str, remote: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Apply a connector-authoritative terminal state under local identity fences."""
+        invocation_id = str(invocation_id or "").strip()
+        remote_status = str(remote.get("status") or "").strip().lower()
+        if not invocation_id:
+            return {"status": "invalid", "error": "invocation_id_required"}
+        if remote_status not in {
+            "queued", "leased", "running", "retry_wait", "cancel_requested",
+            "orphaned", "succeeded", "failed", "cancelled", "not_found", "error",
+        }:
+            return {"status": "invalid", "error": "unsupported_remote_status"}
+
+        def _do(conn):
+            row = conn.execute(
+                """SELECT state, proposal_id, result_hash FROM relay_invocations
+                   WHERE invocation_id=?""",
+                (invocation_id,),
+            ).fetchone()
+            if row is None:
+                return {"status": "not_found"}
+            if row["state"] in {"completed", "terminated"}:
+                return {"status": "duplicate", "state": row["state"]}
+            if remote_status in {
+                "queued", "leased", "running", "retry_wait", "cancel_requested",
+                "orphaned", "not_found", "error",
+            }:
+                return {"status": "unchanged", "state": row["state"]}
+
+            now = time.time()
+            if remote_status == "succeeded":
+                proposal_id = str(remote.get("proposal_id") or "").strip()
+                result_hash = str(remote.get("result_hash") or "").strip()
+                if (
+                    row["state"] != "proposal_pending"
+                    or not proposal_id
+                    or proposal_id != str(row["proposal_id"] or "")
+                    or result_hash != str(row["result_hash"] or "")
+                ):
+                    return {"status": "conflict", "error": "remote_result_identity_conflict"}
+                proposal = conn.execute(
+                    """SELECT state, receipt_json FROM relay_proposals
+                       WHERE proposal_id=? AND invocation_id=? AND payload_hash=?""",
+                    (proposal_id, invocation_id, result_hash),
+                ).fetchone()
+                if proposal is None:
+                    return {"status": "conflict", "error": "local_proposal_missing"}
+                receipt = {
+                    "success": True,
+                    "message_id": "proposal-" + str(remote.get("run_id") or ""),
+                    "proposal_id": proposal_id,
+                    "invocation_id": invocation_id,
+                    "result_hash": result_hash,
+                    "outbox_ids": list(remote.get("outbox_ids") or []),
+                    "disposition": "committed",
+                }
+                receipt_json = self._relay_canonical_json(receipt)
+                if proposal["receipt_json"]:
+                    if proposal["receipt_json"] != receipt_json:
+                        return {"status": "conflict", "error": "receipt_identity_conflict"}
+                    return {"status": "duplicate", "state": "completed"}
+                updated = conn.execute(
+                    """UPDATE relay_invocations SET state='completed', updated_at=?
+                       WHERE invocation_id=? AND state='proposal_pending'
+                         AND proposal_id=? AND result_hash=?""",
+                    (now, invocation_id, proposal_id, result_hash),
+                ).rowcount
+                if updated != 1:
+                    return {"status": "conflict", "error": "terminal_fence_lost"}
+                conn.execute(
+                    """UPDATE relay_proposals SET state='committed', receipt_json=?, updated_at=?
+                       WHERE proposal_id=?""",
+                    (receipt_json, now, proposal_id),
+                )
+                self._maybe_prune_relay_v2_retention(conn, now)
+                return {"status": "repaired", "state": "completed", "receipt": receipt}
+
+            error = str(remote.get("error") or remote_status)[:2000]
+            conn.execute(
+                """UPDATE relay_proposals SET state='terminated', updated_at=?
+                   WHERE invocation_id=? AND state='pending' AND receipt_json IS NULL""",
+                (now, invocation_id),
+            )
+            updated = conn.execute(
+                """UPDATE relay_invocations
+                   SET state='terminated', error=?, dispatch_lease_until=NULL,
+                       dispatch_token=NULL, dispatch_owner=NULL, updated_at=?
+                   WHERE invocation_id=? AND state IN ('admitted','running','proposal_pending')""",
+                (f"golem:{remote_status}:{error}", now, invocation_id),
+            ).rowcount
+            if updated != 1:
+                return {"status": "conflict", "error": "terminal_fence_lost"}
+            self._maybe_prune_relay_v2_retention(conn, now)
+            return {"status": "repaired", "state": "terminated", "terminal_state": remote_status}
+
+        return self._execute_write(_do)
 
     def record_relay_proposal_receipt(self, proposal_id: str, receipt: Dict[str, Any]) -> Dict[str, Any]:
         def _do(conn):

@@ -260,6 +260,10 @@ def _transport(store=None) -> WebSocketRelayTransport:
     transport._invocation_tasks = set()
     transport._invocation_task_by_id = {}
     transport._invocation_dispatch_owner = "this-owner"
+    transport._reconcile_pending = {}
+    transport._reconcile_task = None
+    transport._closing = False
+    transport._outbound_timeout_s = 1.0
     async def _request_response(action, *, platform=None):
         return {
             "success": True,
@@ -272,6 +276,34 @@ def _transport(store=None) -> WebSocketRelayTransport:
     transport._send = AsyncMock()
     transport._inbound = AsyncMock()
     return transport
+
+
+@pytest.mark.asyncio
+async def test_golem_invocation_status_response_resolves_reconciliation_query():
+    transport = _transport()
+    pending = asyncio.create_task(
+        transport._query_golem_invocation_status("invoke-1")
+    )
+    while not transport._send.await_args_list:
+        await asyncio.sleep(0)
+    request = transport._send.await_args.args[0]
+    assert request["type"] == "golem_invocation_status_v1"
+    assert request["invocation_id"] == "invoke-1"
+
+    await transport._handle_frame(json.dumps({
+        "type": "golem_invocation_status_result_v1",
+        "request_id": request["request_id"],
+        "invocation_id": "invoke-1",
+        "status": "succeeded",
+        "run_id": "run-1",
+        "proposal_id": "proposal-1",
+        "result_hash": "hash-1",
+        "outbox_ids": ["outbox-1"],
+    }))
+    result = await pending
+    assert result["status"] == "succeeded"
+    assert result["outbox_ids"] == ["outbox-1"]
+    assert transport._reconcile_pending == {}
 
 
 @pytest.mark.asyncio
@@ -414,6 +446,39 @@ async def test_v2_notify_true_send_is_wrapped_as_durable_visible_reply():
     assert sent["content"] == "final answer"
     assert store.proposals and store.receipts
     assert store.proposals[0][2:] == ("lease-1", 1)
+
+
+@pytest.mark.asyncio
+async def test_v2_durable_reply_preserves_delivery_anchor_in_hash():
+    store = _Store()
+    transport = _transport(store)
+    token = set_verified_actor(
+        {"role": "participant_not_owner"}, "invoke-1", "lease-1", 1
+    )
+    try:
+        await transport.send_outbound(
+            {
+                "op": "send",
+                "chat_id": "room",
+                "content": "anchored answer",
+                "reply_to": "wechat-message-42",
+                "metadata": {
+                    "notify": True,
+                    "mention_actor_id": "wxid_alice",
+                    "mention_actor_name": "Alice",
+                },
+            }
+        )
+    finally:
+        reset_verified_actor(token)
+
+    sent = transport._request_response.await_args.args[0]
+    assert sent["delivery"] == {
+        "reply_to_message_id": "wechat-message-42",
+        "mention_actor_id": "wxid_alice",
+        "mention_actor_name": "Alice",
+    }
+    assert store.proposals[0][1]["delivery"] == sent["delivery"]
 
 
 @pytest.mark.asyncio

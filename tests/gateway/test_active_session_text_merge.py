@@ -47,6 +47,7 @@ def _make_event(
     user_id: str = "u1",
     user_name: str | None = None,
     thread_id: str | None = None,
+    relay_invocation_id: str | None = None,
 ) -> MessageEvent:
     source = SessionSource(
         platform=Platform.TELEGRAM,
@@ -55,6 +56,7 @@ def _make_event(
         user_id=user_id,
         user_name=user_name,
         thread_id=thread_id,
+        relay_invocation_id=relay_invocation_id,
     )
     return MessageEvent(
         text=text,
@@ -269,6 +271,78 @@ async def test_text_debounce_does_not_merge_different_senders():
 
     assert adapter._pending_messages[session_key].text == "from alice"
     assert _debounced_event(adapter, session_key).text == "from bob"
+
+
+@pytest.mark.asyncio
+async def test_text_debounce_preserves_three_senders_in_fifo_order():
+    adapter = _make_adapter()
+    adapter._busy_text_debounce_seconds = 1.0
+    events = [
+        _make_event(
+            f"from {name}",
+            chat_type="group",
+            user_id=name,
+            user_name=name.title(),
+            thread_id="topic-1",
+        )
+        for name in ("alice", "bob", "carol")
+    ]
+    session_key = build_session_key(events[0].source)
+    adapter._active_sessions[session_key] = asyncio.Event()
+
+    for event in events:
+        await adapter.handle_message(event)
+    await adapter._flush_text_debounce_now(session_key)
+
+    assert adapter.get_pending_message(session_key).text == "from alice"
+    assert adapter.get_pending_message(session_key).text == "from bob"
+    assert adapter.get_pending_message(session_key).text == "from carol"
+    assert adapter.get_pending_message(session_key) is None
+
+
+@pytest.mark.asyncio
+async def test_relay_invocations_from_same_actor_are_distinct_fifo_turns():
+    adapter = _make_adapter()
+    adapter._busy_text_mode = ""
+    events = [
+        _make_event(
+            text,
+            chat_type="group",
+            user_id="alice",
+            thread_id="topic-1",
+            relay_invocation_id=invocation,
+        )
+        for text, invocation in (("first", "invoke-1"), ("second", "invoke-2"))
+    ]
+    session_key = build_session_key(events[0].source)
+    adapter._active_sessions[session_key] = asyncio.Event()
+
+    for event in events:
+        await adapter.handle_message(event)
+
+    assert adapter.get_pending_message(session_key) is events[0]
+    assert adapter.get_pending_message(session_key) is events[1]
+
+
+def test_discard_pending_messages_clears_fifo_overflow():
+    adapter = _make_adapter()
+    events = [
+        _make_event(
+            f"from {name}",
+            chat_type="group",
+            user_id=name,
+            thread_id="topic-1",
+        )
+        for name in ("alice", "bob", "carol")
+    ]
+    session_key = build_session_key(events[0].source)
+    for event in events:
+        assert adapter._enqueue_pending_message(session_key, event)
+
+    adapter._discard_pending_messages(session_key)
+
+    assert adapter.get_pending_message(session_key) is None
+    assert session_key not in adapter._pending_message_queues
 
 
 @pytest.mark.asyncio

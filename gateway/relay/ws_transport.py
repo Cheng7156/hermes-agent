@@ -58,6 +58,7 @@ WEBSOCKETS_AVAILABLE = websockets is not None
 _HANDSHAKE_TIMEOUT_S = 30.0
 _OUTBOUND_TIMEOUT_S = 30.0
 _INVOCATION_LEASE_RENEW_INTERVAL_S = 60.0
+_INVOCATION_RECONCILE_INTERVAL_S = 60.0
 
 # Phase 7 Unit 7d-B: the application close code the connector sends when it
 # rejects/revokes a gateway's WS upgrade auth (mirrors the connector's
@@ -454,6 +455,8 @@ class WebSocketRelayTransport:
         self._invocation_tasks: set[asyncio.Task[Any]] = set()
         self._invocation_task_by_id: Dict[str, asyncio.Task[Any]] = {}
         self._invocation_dispatch_owner = _new_dispatch_owner_identity()
+        self._reconcile_pending: Dict[str, asyncio.Future[Dict[str, Any]]] = {}
+        self._reconcile_task: Optional[asyncio.Task[None]] = None
 
     # ── lifecycle ────────────────────────────────────────────────────────
     async def connect(self) -> bool:
@@ -515,6 +518,13 @@ class WebSocketRelayTransport:
 
     async def disconnect(self) -> None:
         self._closing = True
+        if self._reconcile_task is not None:
+            self._reconcile_task.cancel()
+            try:
+                await self._reconcile_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+            self._reconcile_task = None
         if self._supervisor is not None:
             self._supervisor.cancel()
             try:
@@ -551,6 +561,10 @@ class WebSocketRelayTransport:
             if not fut.done():
                 fut.set_exception(RuntimeError("relay transport closed"))
         self._pending.clear()
+        for fut in self._reconcile_pending.values():
+            if not fut.done():
+                fut.set_exception(RuntimeError("relay transport closed"))
+        self._reconcile_pending.clear()
         if self._going_idle_ack is not None and not self._going_idle_ack.done():
             self._going_idle_ack.set_exception(RuntimeError("relay transport closed"))
 
@@ -604,7 +618,22 @@ class WebSocketRelayTransport:
                     _result_kind, _content = "effect_only", None
                 else:
                     _result_kind = "visible_reply"
-                _seed = {"invocation_id": _invocation_id, "result_kind": _result_kind, "content": _content, "effects": []}
+                _delivery: Dict[str, Any] = {}
+                _reply_to = action.get("reply_to")
+                if _reply_to is not None and str(_reply_to).strip():
+                    _delivery["reply_to_message_id"] = str(_reply_to).strip()
+                for _key in ("mention_actor_id", "mention_actor_name"):
+                    _value = _metadata.get(_key) if isinstance(_metadata, dict) else None
+                    if _value is not None and str(_value).strip():
+                        _delivery[_key] = str(_value).strip()
+                _seed = {
+                    "invocation_id": _invocation_id,
+                    "result_kind": _result_kind,
+                    "content": _content,
+                    "effects": [],
+                }
+                if _delivery:
+                    _seed["delivery"] = _delivery
                 from hermes_state import SessionDB
                 _proposal_id = f"proposal_v1:{_invocation_id}:{SessionDB._relay_hash(_seed)[:24]}"
                 action = {
@@ -612,6 +641,8 @@ class WebSocketRelayTransport:
                     "proposal_id": _proposal_id, "result_kind": _result_kind,
                     "content": _content, "effects": [],
                 }
+                if _delivery:
+                    action["delivery"] = _delivery
         if action.get("op") != "commit_run_result_v1":
             return await self._request_response(action, platform=platform)
         if not self._observation_v2_enabled:
@@ -947,6 +978,13 @@ class WebSocketRelayTransport:
             self._handshake_succeeded = True
             if self._descriptor_ready is not None and not self._descriptor_ready.done():
                 self._descriptor_ready.set_result(descriptor)
+            if self._observation_v2_enabled and (
+                self._reconcile_task is None or self._reconcile_task.done()
+            ):
+                self._reconcile_task = asyncio.create_task(
+                    self._reconcile_invocations_loop(),
+                    name="relay-invocation-reconcile",
+                )
         elif ftype == "inbound":
             if self._observation_v2_enabled:
                 await self._send({
@@ -973,6 +1011,10 @@ class WebSocketRelayTransport:
             fut = self._pending.get(frame.get("requestId", ""))
             if fut is not None and not fut.done():
                 fut.set_result(frame.get("result", {}))
+        elif ftype == "golem_invocation_status_result_v1":
+            fut = self._reconcile_pending.get(str(frame.get("request_id") or ""))
+            if fut is not None and not fut.done():
+                fut.set_result(dict(frame))
         elif ftype == "interrupt_inbound":
             # Bridged into the adapter's interrupt path by the runner wiring.
             handler = getattr(self, "_interrupt_inbound_handler", None)
@@ -997,6 +1039,65 @@ class WebSocketRelayTransport:
             from hermes_state import SessionDB
             self._observation_db = SessionDB()
         return self._observation_db
+
+    async def _query_golem_invocation_status(self, invocation_id: str) -> Dict[str, Any]:
+        request_id = f"reconcile-{uuid.uuid4().hex}"
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[Dict[str, Any]] = loop.create_future()
+        self._reconcile_pending[request_id] = future
+        try:
+            await self._send({
+                "type": "golem_invocation_status_v1",
+                "request_id": request_id,
+                "invocation_id": invocation_id,
+            })
+            return await asyncio.wait_for(future, timeout=self._outbound_timeout_s)
+        finally:
+            self._reconcile_pending.pop(request_id, None)
+
+    async def _reconcile_invocations_once(self) -> None:
+        store = self._observation_store()
+        invocation_ids = await asyncio.to_thread(
+            store.list_relay_invocations_for_reconciliation, 256
+        )
+        semaphore = asyncio.Semaphore(8)
+
+        async def reconcile(invocation_id: str) -> None:
+            async with semaphore:
+                remote = await self._query_golem_invocation_status(invocation_id)
+                result = await asyncio.to_thread(
+                    store.reconcile_golem_invocation_status,
+                    invocation_id,
+                    remote,
+                )
+                if result.get("status") == "repaired":
+                    logger.info(
+                        "relay reconciled invocation %s to %s",
+                        invocation_id,
+                        result.get("state"),
+                    )
+                    task = self._invocation_task_by_id.get(invocation_id)
+                    if task is not None and not task.done():
+                        task.cancel()
+                elif result.get("status") == "conflict":
+                    logger.warning(
+                        "relay invocation reconciliation conflict: invocation=%s error=%s",
+                        invocation_id,
+                        result.get("error"),
+                    )
+
+        if invocation_ids:
+            await asyncio.gather(*(reconcile(value) for value in invocation_ids))
+
+    async def _reconcile_invocations_loop(self) -> None:
+        while not self._closing:
+            try:
+                await self._reconcile_invocations_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("relay invocation reconciliation pass failed", exc_info=True)
+            await asyncio.sleep(_INVOCATION_RECONCILE_INTERVAL_S)
 
     async def _handle_observe_batch_v1(self, frame: Dict[str, Any]) -> None:
         request_id = frame.get("request_id")

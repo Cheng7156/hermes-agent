@@ -2464,6 +2464,12 @@ class BasePlatformAdapter(ABC):
         # a newer task's guard, leaving stale busy state.
         self._active_sessions: Dict[str, asyncio.Event] = {}
         self._pending_messages: Dict[str, MessageEvent] = {}
+        # Keep the historical head-slot API for callers/tests that stage one
+        # follow-up directly, while preserving every additional actor turn in
+        # arrival order.  Relay invocations are never merged across invocation
+        # ids; doing so would leave one durable invocation without a terminal
+        # result.
+        self._pending_message_queues: Dict[str, List[MessageEvent]] = {}
         self._session_tasks: Dict[str, asyncio.Task] = {}
         # Legacy busy_text_mode env var; when unset the runner syncs the
         # resolved value (driven by busy_input_mode) onto the adapter after
@@ -4402,7 +4408,89 @@ class BasePlatformAdapter(ABC):
 
         existing_sender = _identity(existing)
         incoming_sender = _identity(event)
-        return existing_sender is not None and existing_sender == incoming_sender
+        if existing_sender is None or existing_sender != incoming_sender:
+            return False
+
+        existing_invocation = str(
+            getattr(getattr(existing, "source", None), "relay_invocation_id", None) or ""
+        )
+        incoming_invocation = str(
+            getattr(getattr(event, "source", None), "relay_invocation_id", None) or ""
+        )
+        return not (
+            (existing_invocation or incoming_invocation)
+            and existing_invocation != incoming_invocation
+        )
+
+    def _pending_message_queue_store(self) -> Dict[str, List[MessageEvent]]:
+        store = getattr(self, "_pending_message_queues", None)
+        if store is None:
+            store = {}
+            self._pending_message_queues = store
+        return store
+
+    def _enqueue_pending_message(
+        self,
+        session_key: str,
+        event: MessageEvent,
+        *,
+        merge_text: bool = False,
+    ) -> bool:
+        """Append one actor/invocation turn without clobbering another.
+
+        The public ``_pending_messages`` mapping remains the queue head so
+        existing command and runner paths stay compatible. Additional turns
+        live in a bounded overflow list and are promoted as the head drains.
+        """
+        head = self._pending_messages.get(session_key)
+        if head is None:
+            self._pending_messages[session_key] = event
+            return True
+
+        store = self._pending_message_queue_store()
+        overflow = store.setdefault(session_key, [])
+        tail = overflow[-1] if overflow else head
+        if self._can_merge_text_debounce_events(tail, event):
+            probe = {session_key: tail}
+            merge_pending_message_event(probe, session_key, event, merge_text=merge_text)
+            if probe[session_key] is tail:
+                return True
+
+        max_pending = 64
+        try:
+            max_pending = max(
+                1,
+                int(getattr(self.config, "extra", {}).get("busy_queue_max_pending", 64)),
+            )
+        except (TypeError, ValueError):
+            pass
+        if 1 + len(overflow) >= max_pending:
+            logger.warning(
+                "[%s] Pending turn queue full for %s (limit=%d); rejecting newest follow-up",
+                self.name,
+                session_key,
+                max_pending,
+            )
+            return False
+        overflow.append(event)
+        return True
+
+    def _pop_pending_message(self, session_key: str) -> Optional[MessageEvent]:
+        """Pop the FIFO head and promote the next waiting actor turn."""
+        event = self._pending_messages.pop(session_key, None)
+        store = self._pending_message_queue_store()
+        overflow = store.get(session_key)
+        if overflow:
+            self._pending_messages[session_key] = overflow.pop(0)
+            if not overflow:
+                store.pop(session_key, None)
+        else:
+            store.pop(session_key, None)
+        return event
+
+    def _discard_pending_messages(self, session_key: str) -> None:
+        self._pending_messages.pop(session_key, None)
+        self._pending_message_queue_store().pop(session_key, None)
 
     def _text_debounce_delay(self, session_key: str) -> float:
         """Return bounded busy-text debounce delay for ``session_key``."""
@@ -4420,21 +4508,10 @@ class BasePlatformAdapter(ABC):
         state = store.get(session_key)
 
         if state is not None and not self._can_merge_text_debounce_events(state.event, event):
-            # Preserve sender attribution in shared sessions. The current
-            # buffer becomes the next pending turn; the new sender starts a
-            # fresh debounce burst when the pending slot allows it.
+            # Preserve sender and invocation attribution in shared sessions.
+            # The old burst enters FIFO; the new actor starts a fresh burst.
             await self._flush_text_debounce_now(session_key)
             state = store.get(session_key)
-            if state is not None and not self._can_merge_text_debounce_events(state.event, event):
-                existing_pending = self._pending_messages.get(session_key)
-                if existing_pending is not None and self._can_merge_text_debounce_events(existing_pending, event):
-                    merge_pending_message_event(
-                        self._pending_messages,
-                        session_key,
-                        event,
-                        merge_text=True,
-                    )
-                return
 
         now = time.monotonic()
         if state is None:
@@ -4491,23 +4568,10 @@ class BasePlatformAdapter(ABC):
             state.task.cancel()
         state.task = None
 
-        existing_pending = self._pending_messages.get(session_key)
-        if (
-            existing_pending is not None
-            and not self._can_merge_text_debounce_events(existing_pending, state.event)
-        ):
-            return False
-
         state = store.pop(session_key, None)
         if state is None:
             return False
-        merge_pending_message_event(
-            self._pending_messages,
-            session_key,
-            state.event,
-            merge_text=True,
-        )
-        return True
+        return self._enqueue_pending_message(session_key, state.event, merge_text=True)
 
     def _discard_text_debounce(self, session_key: str) -> None:
         """Cancel and drop pending text debounce state for control commands."""
@@ -4582,7 +4646,7 @@ class BasePlatformAdapter(ABC):
             session_key,
         )
         self._active_sessions.pop(session_key, None)
-        self._pending_messages.pop(session_key, None)
+        self._discard_pending_messages(session_key)
         self._session_tasks.pop(session_key, None)
         self._discard_text_debounce(session_key)
         return True
@@ -4681,7 +4745,7 @@ class BasePlatformAdapter(ABC):
                     exc_info=True,
                 )
         if discard_pending:
-            self._pending_messages.pop(session_key, None)
+            self._discard_pending_messages(session_key)
             self._discard_text_debounce(session_key)
         if release_guard:
             self._release_session_guard(session_key)
@@ -4698,7 +4762,7 @@ class BasePlatformAdapter(ABC):
         command was running — spawns a fresh processing task for it.
         """
         await self._flush_text_debounce_now(session_key)
-        pending_event = self._pending_messages.pop(session_key, None)
+        pending_event = self._pop_pending_message(session_key)
         self._release_session_guard(session_key, guard=command_guard)
         if pending_event is None:
             return
@@ -4941,7 +5005,7 @@ class BasePlatformAdapter(ABC):
             # then process them immediately after the current task finishes.
             if event.message_type == MessageType.PHOTO:
                 logger.debug("[%s] Queuing photo follow-up for session %s without interrupt", self.name, session_key)
-                merge_pending_message_event(self._pending_messages, session_key, event)
+                self._enqueue_pending_message(session_key, event)
                 return  # Don't interrupt now - will run after current task completes
 
             if self._is_queue_text_debounce_candidate(event):
@@ -4960,8 +5024,7 @@ class BasePlatformAdapter(ABC):
                     self.name,
                     session_key,
                 )
-                merge_pending_message_event(
-                    self._pending_messages,
+                self._enqueue_pending_message(
                     session_key,
                     event,
                     merge_text=event.message_type == MessageType.TEXT,
@@ -5435,7 +5498,7 @@ class BasePlatformAdapter(ABC):
 
             # Check if there's a pending message that was queued during our processing
             if session_key in self._pending_messages:
-                pending_event = self._pending_messages.pop(session_key)
+                pending_event = self._pop_pending_message(session_key)
                 logger.debug("[%s] Processing queued follow-up message", self.name)
                 # Keep the _active_sessions entry live across the turn chain
                 # and only CLEAR the interrupt Event — do NOT delete the entry.
@@ -5558,24 +5621,21 @@ class BasePlatformAdapter(ABC):
             # busy-handler path.  Without this block, we would delete the
             # active-session entry and the queued message would be silently
             # dropped (user never gets a reply).
-            late_pending = self._pending_messages.pop(session_key, None)
+            current_task = asyncio.current_task()
+            existing_task = self._session_tasks.get(session_key)
+            another_task_owns_session = (
+                existing_task is not None and existing_task is not current_task
+            )
+            # A follow-up task that already owns this session must see the
+            # existing FIFO head in place. Otherwise pop exactly one head and
+            # let _pop_pending_message promote the next actor for that task.
+            late_pending = (
+                self._pending_messages.get(session_key)
+                if another_task_owns_session
+                else self._pop_pending_message(session_key)
+            )
             if late_pending is not None:
-                current_task = asyncio.current_task()
-                existing_task = self._session_tasks.get(session_key)
-                if (
-                    existing_task is not None
-                    and existing_task is not current_task
-                ):
-                    # The in-band drain (or an earlier late-arrival drain)
-                    # already spawned a follow-up task that owns this
-                    # session.  Re-queue the late-arrival event so that
-                    # task picks it up — avoids spawning two concurrent
-                    # _process_message_background tasks for the same key
-                    # (#17758 follow-up: prevents the create_task path
-                    # from racing with itself across the in-band/finally
-                    # boundary).
-                    self._pending_messages[session_key] = late_pending
-                else:
+                if not another_task_owns_session:
                     logger.debug(
                         "[%s] Late-arrival pending message during cleanup — spawning drain task",
                         self.name,
@@ -5692,6 +5752,7 @@ class BasePlatformAdapter(ABC):
         self._expected_cancelled_tasks.clear()
         self._session_tasks.clear()
         self._pending_messages.clear()
+        self._pending_message_queue_store().clear()
         self._active_sessions.clear()
         for state in list(self._text_debounce_store().values()):
             if state.task is not None and not state.task.done():
@@ -5704,7 +5765,7 @@ class BasePlatformAdapter(ABC):
     
     def get_pending_message(self, session_key: str) -> Optional[MessageEvent]:
         """Get and clear any pending message for a session."""
-        return self._pending_messages.pop(session_key, None)
+        return self._pop_pending_message(session_key)
     
     def build_source(
         self,
