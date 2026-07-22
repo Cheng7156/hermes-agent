@@ -1331,6 +1331,7 @@ class WebSocketRelayTransport:
                 # already propagated through _on_inbound to the actual agent;
                 # never let this stale task release or terminate the new run.
                 return
+            terminal_state = "cancelled"
             send_termination = await asyncio.to_thread(
                 self._observation_store().release_relay_invocation_claim,
                 invocation_id,

@@ -554,6 +554,39 @@ async def test_lease_loss_cancels_dispatch_and_suppresses_stale_termination(monk
 
 
 @pytest.mark.asyncio
+async def test_cancelled_dispatch_reports_cancelled_terminal_state():
+    store = _Store(_observation(), status="running")
+    transport = _transport(store)
+    started = asyncio.Event()
+
+    async def inbound(_event):
+        started.set()
+        await asyncio.Future()
+
+    transport._inbound = AsyncMock(side_effect=inbound)
+    task = asyncio.create_task(
+        transport._dispatch_claimed_invocation(
+            {
+                "conversation_id": "c1",
+                "current_observation_id": "o1",
+                "required_context_seq": 1,
+                "agent_session": {"platform": "relay", "chat_id": "room"},
+            },
+            "invoke-1",
+            {"dispatch_token": "lease-1", "dispatch_generation": 1},
+        )
+    )
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert store.releases
+    terminated = transport._send.await_args.args[0]
+    assert terminated["type"] == "run_terminated_v1"
+    assert terminated["terminal_state"] == "cancelled"
+
+
+@pytest.mark.asyncio
 async def test_adapter_bridge_cancellation_cancels_real_session_task():
     adapter = RelayAdapter(PlatformConfig(), _descriptor())
     adapter.handle_message = AsyncMock()
