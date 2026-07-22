@@ -956,6 +956,8 @@ def _build_gateway_agent_history(
     *,
     channel_prompt: Optional[str] = None,
     inject_timestamps: bool = False,
+    session_id: Optional[str] = None,
+    conversation_id: Optional[str] = None,
 ) -> tuple[List[Dict[str, Any]], Optional[str]]:
     """Convert stored gateway transcript rows into agent replay messages.
 
@@ -976,9 +978,15 @@ def _build_gateway_agent_history(
     )
 
     _msg_tz = _get_msg_tz()
+    from agent.relay_context import (
+        is_projection_api_content,
+        prune_relay_observe_turns,
+    )
+
     agent_history: List[Dict[str, Any]] = []
     observed_group_context: List[str] = []
     separate_observed_context = _uses_telegram_observed_group_context(channel_prompt)
+    stripped_projection_rows = 0
 
     for msg in history or []:
         role = msg.get("role")
@@ -1029,8 +1037,39 @@ def _build_gateway_agent_history(
             # can read it. The timestamp is dropped from assistant messages
             # because they don't need it; the replay-tail strippers look at
             # assistant(tool_calls), not timestamps.
-            entry = _build_replay_entry(role, content, msg, preserve_timestamp=(role == "user"))
+            replay_source = msg
+            if is_projection_api_content(content, msg.get("api_content")):
+                replay_source = dict(msg)
+                replay_source.pop("api_content", None)
+                stripped_projection_rows += 1
+            entry = _build_replay_entry(
+                role,
+                content,
+                replay_source,
+                preserve_timestamp=(role == "user"),
+            )
             agent_history.append(entry)
+
+    agent_history, observe_pairs, observe_rows = prune_relay_observe_turns(
+        agent_history
+    )
+    if stripped_projection_rows:
+        logger.info(
+            "relay projection stripped session_id=%s conversation_id=%s "
+            "projection_rows=%d",
+            session_id or "-",
+            conversation_id or "-",
+            stripped_projection_rows,
+        )
+    if observe_pairs:
+        logger.info(
+            "relay observe turns pruned session_id=%s conversation_id=%s "
+            "observe_pairs=%d removed_rows=%d",
+            session_id or "-",
+            conversation_id or "-",
+            observe_pairs,
+            observe_rows,
+        )
 
     # Strip interrupted tool-call tails so the LLM doesn't re-execute
     # tools that were killed mid-flight.
@@ -20392,6 +20431,21 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             agent.reasoning_config = reasoning_config
             agent.service_tier = self._service_tier
             agent.request_overrides = turn_route.get("request_overrides") or {}
+            _relay_group_context = bool(
+                getattr(source, "relay_invocation_id", None)
+                and getattr(source, "chat_type", "") == "group"
+            )
+            _configure_relay_group = getattr(
+                agent.context_compressor,
+                "configure_relay_group",
+                None,
+            )
+            if callable(_configure_relay_group):
+                _configure_relay_group(
+                    enabled=_relay_group_context,
+                    session_id=session_id,
+                    conversation_id=session_key or "",
+                )
             # Must-deliver notes for THIS turn ride the current user message
             # (api_content sidecar), never the system prompt: staged by
             # _handle_message_with_agent (auto-reset note, first-contact
@@ -20563,6 +20617,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 history,
                 channel_prompt=channel_prompt,
                 inject_timestamps=_message_timestamps_enabled(_load_gateway_config()),
+                session_id=session_id,
+                conversation_id=session_key,
             )
 
             # FTS write-corruption guard (#50502): when message persistence
@@ -20589,6 +20645,36 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     # dangerous confirmation can't slip through this path
                     # either. Idempotent; messages without timestamps are
                     # untouched.
+                    from agent.relay_context import (
+                        prune_relay_observe_turns,
+                        strip_projection_sidecars,
+                    )
+
+                    _selected, _projection_rows = strip_projection_sidecars(
+                        _selected
+                    )
+                    if _projection_rows:
+                        logger.info(
+                            "relay projection stripped session_id=%s "
+                            "conversation_id=%s projection_rows=%d "
+                            "source=live_cache",
+                            session_id or "-",
+                            session_key or "-",
+                            _projection_rows,
+                        )
+                    _selected, _observe_pairs, _observe_rows = (
+                        prune_relay_observe_turns(_selected)
+                    )
+                    if _observe_pairs:
+                        logger.info(
+                            "relay observe turns pruned session_id=%s "
+                            "conversation_id=%s observe_pairs=%d removed_rows=%d "
+                            "source=live_cache",
+                            session_id or "-",
+                            session_key or "-",
+                            _observe_pairs,
+                            _observe_rows,
+                        )
                     agent_history = _strip_stale_dangerous_confirmations(
                         _selected, now=time.time()
                     )
@@ -20888,11 +20974,30 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     _conversation_kwargs["persist_user_message"] = _persist_user_message_override
                 elif observed_group_context:
                     _conversation_kwargs["persist_user_message"] = message
+                if getattr(source, "relay_invocation_id", None):
+                    # Observation projection and connector identity framing are
+                    # current-turn input. Persisting the full API bytes as an
+                    # api_content sidecar makes every projection replay forever.
+                    _conversation_kwargs["persist_user_api_content"] = False
                 if moa_config is not None:
                     _conversation_kwargs["moa_config"] = moa_config
                 if _persist_user_timestamp_override is not None:
                     _conversation_kwargs["persist_user_timestamp"] = _persist_user_timestamp_override
                 result = agent.run_conversation(_api_run_message, **_conversation_kwargs)
+                _prepare_relay_checkpoint = getattr(
+                    agent.context_compressor,
+                    "maybe_prepare_relay_checkpoint",
+                    None,
+                )
+                if callable(_prepare_relay_checkpoint):
+                    _prepare_relay_checkpoint(
+                        result.get("messages") or [],
+                        prompt_tokens=getattr(
+                            agent.context_compressor,
+                            "last_real_prompt_tokens",
+                            0,
+                        ),
+                    )
             finally:
                 unregister_gateway_notify(_approval_session_key)
                 # Cancel any pending clarify entries so blocked agent

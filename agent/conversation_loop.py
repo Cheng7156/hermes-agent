@@ -594,6 +594,7 @@ def run_conversation(
     persist_user_message: Optional[Any] = None,
     persist_user_timestamp: Optional[float] = None,
     moa_config: Optional[dict[str, Any]] = None,
+    persist_user_api_content: bool = True,
 ) -> Dict[str, Any]:
     """
     Run a complete conversation with tool calling until completion.
@@ -611,7 +612,9 @@ def run_conversation(
             synthetic prefixes.
         persist_user_timestamp: Optional platform event timestamp to store
             as metadata on that persisted user message.
-                or queuing follow-up prefetch work.
+        persist_user_api_content: Whether API-only current-turn bytes may be
+            stored in the replay sidecar. Relay observation projection passes
+            False because that context is deliberately current-turn-only.
 
     Returns:
         Dict: Complete conversation result with final response and message history
@@ -656,6 +659,7 @@ def run_conversation(
         # MoA turns append per-call aggregated context to the API copy of the
         # user message, so no byte-stable api_content sidecar can be stamped.
         moa_active=bool(moa_config),
+        persist_user_api_content=persist_user_api_content,
     )
     user_message = _ctx.user_message
     original_user_message = _ctx.original_user_message

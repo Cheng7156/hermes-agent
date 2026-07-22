@@ -283,6 +283,7 @@ def build_turn_context(
     set_current_write_origin,
     ra,
     moa_active: bool = False,
+    persist_user_api_content: bool = True,
 ) -> TurnContext:
     """Run the once-per-turn setup and return the loop's input context.
 
@@ -364,6 +365,7 @@ def build_turn_context(
     agent._persist_user_message_idx = None
     agent._persist_user_message_override = persist_user_message
     agent._persist_user_message_timestamp = persist_user_timestamp
+    agent._persist_user_api_content = bool(persist_user_api_content)
     # Generate unique task_id if not provided to isolate VMs between tasks.
     effective_task_id = task_id or str(uuid.uuid4())
     agent._current_task_id = effective_task_id
@@ -820,6 +822,7 @@ def build_turn_context(
     # sent bytes" (MoA keeps its pre-sidecar cache behavior).
     if (
         not moa_active
+        and persist_user_api_content
         and getattr(agent, "api_mode", None) != "codex_app_server"
         and 0 <= current_turn_user_idx < len(messages)
         and messages[current_turn_user_idx].get("role") == "user"

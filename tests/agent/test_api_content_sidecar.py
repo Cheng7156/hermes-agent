@@ -315,6 +315,16 @@ class TestPrologueStamping:
             ctx = _build(agent)
         assert "api_content" not in ctx.messages[ctx.current_turn_user_idx]
 
+    def test_relay_transient_context_disables_sidecar_stamp(self):
+        agent = _FakeAgent()
+        with patch(
+            "hermes_cli.plugins.invoke_hook",
+            return_value=[{"context": "PLUGIN-CTX"}],
+        ):
+            ctx = _build(agent, persist_user_api_content=False)
+        assert "api_content" not in ctx.messages[ctx.current_turn_user_idx]
+        assert agent.api_content_at_persist is None
+
 
 # ---------------------------------------------------------------------------
 # Flush: persist-override rows keep the sent bytes in the sidecar (#48677)
@@ -380,6 +390,31 @@ class TestFlushOverrideSidecar:
             msgs = db.get_messages_as_conversation(sid)
             assert msgs[0]["content"] == "clean text"
             assert msgs[0]["api_content"] == "live text\n\nPLUGIN-CTX"
+        finally:
+            db.close()
+
+    def test_transient_override_never_persists_api_content(self, tmp_path):
+        db = SessionDB(db_path=tmp_path / "state.db")
+        sid = "sess-transient-relay"
+        db.create_session(session_id=sid, source="gateway")
+        try:
+            agent = self._make_agent(db, sid)
+            messages = [
+                {
+                    "role": "user",
+                    "content": "historical projection\n\ncurrent envelope",
+                    "api_content": "historical projection\n\ncurrent envelope\n\nPLUGIN",
+                }
+            ]
+            agent._persist_user_message_idx = 0
+            agent._persist_user_message_override = "current envelope"
+            agent._persist_user_message_timestamp = None
+            agent._persist_user_api_content = False
+            agent._flush_messages_to_session_db(messages, None)
+
+            stored = db.get_messages_as_conversation(sid)
+            assert stored[0]["content"] == "current envelope"
+            assert "api_content" not in stored[0]
         finally:
             db.close()
 

@@ -1714,6 +1714,8 @@ class AIAgent:
                     not isinstance(msg.get("content"), list) or isinstance(override, list)
                 ):
                     msg["content"] = override
+                if not bool(getattr(self, "_persist_user_api_content", True)):
+                    msg.pop("api_content", None)
                 if timestamp is not None:
                     msg["timestamp"] = timestamp
 
@@ -1952,6 +1954,9 @@ class AIAgent:
                 is_current_turn_user = (
                     _ov_idx == _msg_idx or msg is pending_cli_message
                 )
+                persist_current_api_content = bool(
+                    getattr(self, "_persist_user_api_content", True)
+                )
                 if is_current_turn_user and msg.get("role") == "user":
                     # Preflight compaction can re-anchor the override index at
                     # a message whose content was MERGED with the compaction
@@ -1975,11 +1980,14 @@ class AIAgent:
                             _row_api_content is None
                             and isinstance(content, str)
                             and content != _ov_content
+                            and persist_current_api_content
                         ):
                             _row_api_content = content
                         content = _ov_content
                     if _ov_timestamp is not None:
                         _row_timestamp = _ov_timestamp
+                    if not persist_current_api_content:
+                        _row_api_content = None
                 # Store the sidecar only when it actually differs.
                 if _row_api_content == content:
                     _row_api_content = None
@@ -1999,6 +2007,7 @@ class AIAgent:
                     and role in ("user", "assistant")
                     and isinstance(content, str)
                     and content
+                    and (not is_current_turn_user or persist_current_api_content)
                     and sanitize_context(content).strip() != content.strip()
                 ):
                     _row_api_content = content
@@ -6345,6 +6354,7 @@ class AIAgent:
         persist_user_message: Optional[Any] = None,
         persist_user_timestamp: Optional[float] = None,
         moa_config: Optional[dict[str, Any]] = None,
+        persist_user_api_content: bool = True,
     ) -> Dict[str, Any]:
         """Forwarder — see ``agent.conversation_loop.run_conversation``."""
         from agent.aux_accounting import (
@@ -6387,6 +6397,7 @@ class AIAgent:
                     persist_user_message,
                     persist_user_timestamp=persist_user_timestamp,
                     moa_config=moa_config,
+                    persist_user_api_content=persist_user_api_content,
                 )
             finally:
                 reset_accounting_context(acct_token)
