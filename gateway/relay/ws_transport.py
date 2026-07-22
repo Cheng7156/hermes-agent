@@ -1077,6 +1077,34 @@ class WebSocketRelayTransport:
         except Exception as exc:  # noqa: BLE001
             logger.exception("relay invocation admission failed")
             admission = {"status": "conflict", "error": str(exc)}
+        if (
+            admission.get("status") == "duplicate"
+            and admission.get("state") == "proposal_pending"
+            and frame.get("require_visible_reply") is True
+            and isinstance(admission.get("result"), dict)
+            and admission["result"].get("result_kind") == "observe"
+        ):
+            try:
+                repair = await asyncio.to_thread(
+                    self._observation_store().repair_invalid_required_observe_proposal,
+                    str(invocation_id or ""),
+                )
+            except Exception as exc:  # noqa: BLE001 - admission must return a protocol ACK
+                logger.exception("relay required-reply observe repair failed")
+                repair = {"status": "error", "error": str(exc)}
+            if repair.get("status") == "repaired":
+                logger.warning(
+                    "relay repaired invalid required-reply observe proposal: invocation=%s proposal=%s",
+                    invocation_id,
+                    repair.get("proposal_id"),
+                )
+                try:
+                    admission = await asyncio.to_thread(
+                        self._observation_store().admit_relay_invocation, frame
+                    )
+                except Exception as exc:  # noqa: BLE001 - admission must return a protocol ACK
+                    logger.exception("relay invocation re-admission after repair failed")
+                    admission = {"status": "conflict", "error": str(exc)}
         claim = {"status": "duplicate"}
         claim_attempted = False
         if admission.get("status") == "admitted" or (
@@ -1304,6 +1332,10 @@ class WebSocketRelayTransport:
                 invocation_id,
             )
             if status.get("status") == "running":
+                if frame.get("require_visible_reply") is True:
+                    raise RuntimeError(
+                        "required-reply invocation completed processing without a terminal result"
+                    )
                 observe_seed = {
                     "invocation_id": invocation_id,
                     "result_kind": "observe", "content": None, "effects": [],

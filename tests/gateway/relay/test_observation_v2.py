@@ -251,6 +251,56 @@ async def test_same_owner_live_task_keeps_duplicate_admission_ack():
 
 
 @pytest.mark.asyncio
+async def test_poisoned_required_observe_is_repaired_and_dispatched_again():
+    class PoisonedStore(_Store):
+        def __init__(self):
+            super().__init__(_observation(), status="completed")
+            self.admissions = 0
+            self.repairs = []
+
+        def admit_relay_invocation(self, frame):
+            self.admissions += 1
+            if self.admissions == 1:
+                return {
+                    "status": "duplicate",
+                    "state": "proposal_pending",
+                    "result": {"result_kind": "observe"},
+                }
+            return {"status": "duplicate", "state": "admitted"}
+
+        def repair_invalid_required_observe_proposal(self, invocation_id):
+            self.repairs.append(invocation_id)
+            return {"status": "repaired", "proposal_id": "poisoned-proposal"}
+
+        def claim_relay_invocation(self, *args, **kwargs):
+            return {
+                "status": "claimed",
+                "state": "running",
+                "dispatch_token": "lease-2",
+                "dispatch_generation": 2,
+            }
+
+    store = PoisonedStore()
+    transport = _transport(store)
+    await transport._handle_invoke_observation_v1(
+        {
+            "request_id": "r1",
+            "invocation_id": "invoke-1",
+            "conversation_id": "c1",
+            "current_observation_id": "o1",
+            "required_context_seq": 1,
+            "require_visible_reply": True,
+            "agent_session": {"platform": "relay", "chat_id": "room"},
+        }
+    )
+    await asyncio.gather(*list(transport._invocation_tasks))
+    assert store.repairs == ["invoke-1"]
+    assert store.admissions == 2
+    assert transport._inbound.await_count == 1
+    assert transport._send.await_args_list[0].args[0]["state"] == "admitted"
+
+
+@pytest.mark.asyncio
 async def test_v2_notify_false_send_remains_progress_not_durable():
     transport = _transport()
     token = set_verified_actor(
@@ -513,6 +563,31 @@ async def test_observe_and_run_terminated_wait_for_processing_completion():
     terminated = transport._send.await_args.args[0]
     assert terminated["type"] == "run_terminated_v1"
     assert terminated["terminal_state"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_required_reply_without_terminal_result_fails_instead_of_observing():
+    store = _Store(_observation(), status="running")
+    transport = _transport(store)
+    await transport._dispatch_claimed_invocation(
+        {
+            "conversation_id": "c1",
+            "current_observation_id": "o1",
+            "required_context_seq": 1,
+            "trigger_kind": "explicit",
+            "require_visible_reply": True,
+            "agent_session": {"platform": "relay", "chat_id": "room"},
+        },
+        "invoke-1",
+        {"dispatch_token": "lease-1", "dispatch_generation": 1},
+    )
+    transport._request_response.assert_not_awaited()
+    assert store.proposals == []
+    assert store.releases
+    assert "without a terminal result" in store.releases[0][-1]
+    terminated = transport._send.await_args.args[0]
+    assert terminated["type"] == "run_terminated_v1"
+    assert terminated["terminal_state"] == "failed"
 
 
 @pytest.mark.asyncio

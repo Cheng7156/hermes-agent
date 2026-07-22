@@ -4897,6 +4897,89 @@ class SessionDB:
             ).rowcount)
         return self._execute_write(_do)
 
+    def repair_invalid_required_observe_proposal(self, invocation_id: str) -> Dict[str, Any]:
+        """Discard the one terminal proposal that the relay can prove is invalid.
+
+        A required-reply invocation can never legally commit ``observe``.  Older
+        gateway versions synthesized that result when inbound processing returned
+        without selecting a terminal response, then persisted it before Golem
+        rejected it.  Reconnect replay consequently retried the same permanently
+        invalid proposal forever.
+
+        Keep this repair deliberately narrow: both durable copies must be the
+        same pending, receipt-free, effect-free observe proposal selected by a
+        required-reply invocation.  Visible/effect proposals and anything with a
+        receipt remain immutable because replaying those could duplicate output.
+        """
+        invocation_id = str(invocation_id or "").strip()
+        if not invocation_id:
+            return {"status": "not_repairable", "error": "invocation_id_required"}
+
+        def _do(conn):
+            row = conn.execute(
+                """SELECT i.state AS invocation_state, i.require_visible_reply,
+                          i.proposal_id, i.result_hash, i.result_json,
+                          p.invocation_id AS proposal_invocation_id,
+                          p.payload_hash, p.payload_json,
+                          p.state AS proposal_state, p.receipt_json
+                   FROM relay_invocations AS i
+                   LEFT JOIN relay_proposals AS p ON p.proposal_id=i.proposal_id
+                   WHERE i.invocation_id=?""",
+                (invocation_id,),
+            ).fetchone()
+            if row is None:
+                return {"status": "not_found"}
+            if (
+                row["invocation_state"] != "proposal_pending"
+                or int(row["require_visible_reply"] or 0) != 1
+                or not row["proposal_id"]
+                or row["proposal_invocation_id"] != invocation_id
+                or row["proposal_state"] != "pending"
+                or row["receipt_json"] is not None
+                or row["result_hash"] != row["payload_hash"]
+                or row["result_json"] != row["payload_json"]
+            ):
+                return {"status": "not_repairable"}
+            try:
+                proposal = json.loads(row["result_json"])
+            except (TypeError, ValueError):
+                return {"status": "not_repairable"}
+            if (
+                proposal.get("op") != "commit_run_result_v1"
+                or proposal.get("invocation_id") != invocation_id
+                or proposal.get("proposal_id") != row["proposal_id"]
+                or proposal.get("result_kind") != "observe"
+                or proposal.get("content") is not None
+                or proposal.get("effects") != []
+                or proposal.get("result_hash") != row["result_hash"]
+                or self._relay_hash({k: v for k, v in proposal.items() if k != "result_hash"})
+                   != row["result_hash"]
+            ):
+                return {"status": "not_repairable"}
+
+            proposal_id = str(row["proposal_id"])
+            conn.execute(
+                """DELETE FROM relay_proposals
+                   WHERE proposal_id=? AND invocation_id=? AND state='pending'
+                     AND receipt_json IS NULL AND payload_hash=? AND payload_json=?""",
+                (proposal_id, invocation_id, row["payload_hash"], row["payload_json"]),
+            )
+            updated = conn.execute(
+                """UPDATE relay_invocations
+                   SET state='admitted', result_json=NULL, result_hash=NULL,
+                       proposal_id=NULL, error=NULL, dispatch_lease_until=NULL,
+                       dispatch_token=NULL, dispatch_owner=NULL, updated_at=?
+                   WHERE invocation_id=? AND state='proposal_pending'
+                     AND require_visible_reply=1 AND proposal_id=?
+                     AND result_hash=? AND result_json=?""",
+                (time.time(), invocation_id, proposal_id, row["result_hash"], row["result_json"]),
+            ).rowcount
+            if updated != 1:
+                raise RuntimeError("required observe proposal repair lost its invocation fence")
+            return {"status": "repaired", "proposal_id": proposal_id}
+
+        return self._execute_write(_do)
+
     def get_relay_invocation_status(self, invocation_id: str) -> Dict[str, Any]:
         with self._lock:
             row = self._conn.execute(

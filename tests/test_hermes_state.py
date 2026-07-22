@@ -6487,6 +6487,67 @@ def test_relay_proposal_is_idempotent_and_receipt_immutable(tmp_path):
     assert db.record_relay_proposal_receipt("p1", changed)["status"] == "conflict"
 
 
+def test_required_observe_proposal_repair_is_exact_and_reclaimable(tmp_path):
+    from hermes_state import SessionDB
+
+    def staged(name, *, kind="observe", required=True):
+        db = SessionDB(tmp_path / f"relay-repair-{name}.db")
+        now = 1.0
+        db._execute_write(lambda conn: conn.execute(
+            """INSERT INTO relay_invocations
+               (invocation_id, conversation_id, required_context_seq, request_hash,
+                require_visible_reply, state, dispatch_token, dispatch_owner,
+                dispatch_generation, created_at, updated_at)
+               VALUES ('i1', 'c1', 0, 'h1', ?, 'running', 'lease-1',
+                       'owner-1', 1, ?, ?)""",
+            (1 if required else 0, now, now),
+        ))
+        proposal = {
+            "op": "commit_run_result_v1",
+            "invocation_id": "i1",
+            "proposal_id": "p1",
+            "result_kind": kind,
+            "content": "hello" if kind == "visible_reply" else None,
+            "effects": [],
+        }
+        proposal["result_hash"] = db._relay_hash(proposal)
+        assert db.commit_relay_proposal(
+            "i1", proposal, dispatch_token="lease-1", dispatch_generation=1
+        )["status"] == "committed"
+        return db
+
+    repaired = staged("valid")
+    result = repaired.repair_invalid_required_observe_proposal("i1")
+    assert result == {"status": "repaired", "proposal_id": "p1"}
+    status = repaired.get_relay_invocation_status("i1")
+    assert status["status"] == "admitted"
+    assert status["proposal_id"] is None
+    assert status["result"] is None
+    assert repaired.get_relay_proposal_status("p1")["status"] == "not_found"
+    assert repaired.claim_relay_invocation(
+        "i1", dispatch_owner="owner-2"
+    )["status"] == "claimed"
+
+    for name, kind, required in (
+        ("visible", "visible_reply", True),
+        ("effect", "effect_only", True),
+        ("ambient", "observe", False),
+    ):
+        db = staged(name, kind=kind, required=required)
+        assert db.repair_invalid_required_observe_proposal("i1")["status"] == "not_repairable"
+        assert db.get_relay_invocation_status("i1")["status"] == "proposal_pending"
+        assert db.get_relay_proposal_status("p1")["status"] == "pending"
+
+    for name, mutation in (
+        ("receipt", "UPDATE relay_proposals SET receipt_json='{}' WHERE proposal_id='p1'"),
+        ("committed", "UPDATE relay_proposals SET state='committed' WHERE proposal_id='p1'"),
+    ):
+        db = staged(name)
+        db._execute_write(lambda conn, sql=mutation: conn.execute(sql))
+        assert db.repair_invalid_required_observe_proposal("i1")["status"] == "not_repairable"
+        assert db.get_relay_invocation_status("i1")["status"] == "proposal_pending"
+
+
 def test_relay_terminal_proposal_rejects_stale_generation_and_receipt_cross_wiring(tmp_path):
     from hermes_state import SessionDB
 
