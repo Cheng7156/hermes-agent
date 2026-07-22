@@ -19,6 +19,7 @@ deprecation cycle until >=2 Class-1 platforms validate them.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 from typing import Any, Callable, Dict, Optional
 
@@ -246,6 +247,12 @@ class RelayAdapter(BasePlatformAdapter):
         if getattr(getattr(event, "source", None), "relay_invocation_id", None):
             completion = asyncio.get_running_loop().create_future()
             setattr(event, "_relay_processing_completion", completion)
+            # BasePlatformAdapter may defer this event behind startup restore or
+            # another turn in the same session.  Preserve the connector-owned
+            # actor/dispatch ContextVars for the eventual processing task; a
+            # fresh task otherwise loses the invocation fence and cannot commit
+            # a V2 durable result.
+            setattr(event, "_relay_processing_context", contextvars.copy_context())
         self._capture_scope(event)
         try:
             await self.handle_message(event)

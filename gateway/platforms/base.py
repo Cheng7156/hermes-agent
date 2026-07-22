@@ -4604,7 +4604,7 @@ class BasePlatformAdapter(ABC):
         guard = interrupt_event or asyncio.Event()
         self._active_sessions[session_key] = guard
 
-        task = asyncio.create_task(self._process_message_background(event, session_key))
+        task = self._create_processing_task(event, session_key)
         self._session_tasks[session_key] = task
         try:
             self._background_tasks.add(task)
@@ -4618,6 +4618,22 @@ class BasePlatformAdapter(ABC):
             task.add_done_callback(self._background_tasks.discard)
             task.add_done_callback(self._expected_cancelled_tasks.discard)
         return True
+
+    def _create_processing_task(self, event: MessageEvent, session_key: str):
+        """Create a message task with relay dispatch context when present.
+
+        Relay V2 binds the invocation id and dispatch fence in ContextVars.
+        Follow-up and startup-restore tasks are created after the original
+        inbound bridge has yielded, so inheriting the current context would
+        otherwise bind them to the previous turn (or to no invocation at all).
+        """
+        context = getattr(event, "_relay_processing_context", None)
+        if context is None or not callable(getattr(context, "copy", None)):
+            return asyncio.create_task(self._process_message_background(event, session_key))
+        return context.copy().run(
+            asyncio.create_task,
+            self._process_message_background(event, session_key),
+        )
 
     async def cancel_session_processing(
         self,
@@ -5442,9 +5458,7 @@ class BasePlatformAdapter(ABC):
                 # exhaust at ~2000 frames and SIGSEGV the process.
                 # Mirror the late-arrival drain pattern below: hand off
                 # to a new task and return so this frame can unwind.
-                drain_task = asyncio.create_task(
-                    self._process_message_background(pending_event, session_key)
-                )
+                drain_task = self._create_processing_task(pending_event, session_key)
                 # Hand ownership of the session to the drain task so
                 # stale-lock detection keeps working while it runs.
                 self._session_tasks[session_key] = drain_task
@@ -5569,9 +5583,7 @@ class BasePlatformAdapter(ABC):
                     _active = self._active_sessions.get(session_key)
                     if _active is not None:
                         _active.clear()
-                    drain_task = asyncio.create_task(
-                        self._process_message_background(late_pending, session_key)
-                    )
+                    drain_task = self._create_processing_task(late_pending, session_key)
                     # Hand ownership of the session to the drain task so stale-lock
                     # detection keeps working while it runs.
                     self._session_tasks[session_key] = drain_task
@@ -5604,7 +5616,11 @@ class BasePlatformAdapter(ABC):
                 current_task = asyncio.current_task()
                 if current_task is not None and self._session_tasks.get(session_key) is current_task:
                     self._cleanup_finished_session_task(session_key, interrupt_event)
-            if relay_completion is not None and not relay_completion.done():
+            if (
+                relay_completion is not None
+                and not relay_completion.done()
+                and not getattr(event, "_hermes_startup_restore_deferred", False)
+            ):
                 relay_completion.set_result(relay_outcome)
     
     def _cleanup_finished_session_task(

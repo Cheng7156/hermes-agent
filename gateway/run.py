@@ -6967,6 +6967,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             queue = []
             self._startup_restore_queue = queue
         queue.append(event)
+        if getattr(event, "_relay_processing_completion", None) is not None:
+            # RelayAdapter is awaiting this future in the original dispatch
+            # task.  The first adapter background task only parked the event;
+            # do not report a synthetic success before replay actually runs.
+            try:
+                setattr(event, "_hermes_startup_restore_deferred", True)
+            except Exception:
+                pass
         try:
             source = event.source
             logger.info(
@@ -6997,6 +7005,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # the restore gate remains closed for any fresh inbound arrivals.
             try:
                 setattr(event, "_hermes_startup_restore_replay", True)
+                setattr(event, "_hermes_startup_restore_deferred", False)
             except Exception:
                 pass
             await adapter.handle_message(event)

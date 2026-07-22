@@ -13,6 +13,7 @@ from gateway.config import PlatformConfig
 from gateway.platforms.base import MessageEvent, MessageType, ProcessingOutcome
 from gateway.relay.actor_context import (
     current_dispatch_claim,
+    current_invocation_id,
     reset_verified_actor,
     set_verified_actor,
 )
@@ -120,6 +121,84 @@ async def test_adapter_inbound_waits_for_background_processing_completion():
     completion = getattr(captured["event"], "_relay_processing_completion")
     completion.set_result(ProcessingOutcome.SUCCESS)
     await task
+
+
+@pytest.mark.asyncio
+async def test_relay_queued_followup_preserves_its_invocation_context():
+    adapter = RelayAdapter(PlatformConfig(), _descriptor())
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    seen = []
+
+    async def handle_message(event):
+        seen.append((event.text, current_invocation_id()))
+        if event.text == "first":
+            first_started.set()
+            await release_first.wait()
+
+    adapter._message_handler = handle_message
+
+    def event(text, invocation_id):
+        return MessageEvent(
+            text=text,
+            message_type=MessageType.TEXT,
+            source=SessionSource(
+                platform=adapter.platform,
+                chat_id="room-1",
+                chat_type="group",
+                relay_invocation_id=invocation_id,
+            ),
+        )
+
+    first_token = set_verified_actor({}, "invoke-1", "lease-1", 1)
+    first_task = asyncio.create_task(adapter._on_inbound(event("first", "invoke-1")))
+    await first_started.wait()
+    reset_verified_actor(first_token)
+
+    second_token = set_verified_actor({}, "invoke-2", "lease-2", 2)
+    second_task = asyncio.create_task(adapter._on_inbound(event("second", "invoke-2")))
+    await asyncio.sleep(0)
+    reset_verified_actor(second_token)
+    release_first.set()
+    await asyncio.gather(first_task, second_task)
+
+    assert seen == [("first", "invoke-1"), ("second", "invoke-2")]
+
+
+@pytest.mark.asyncio
+async def test_relay_startup_defer_does_not_complete_before_replay():
+    adapter = RelayAdapter(PlatformConfig(), _descriptor())
+    calls = []
+    first_call = asyncio.Event()
+
+    async def handle_message(event):
+        calls.append(current_invocation_id())
+        first_call.set()
+
+    adapter._message_handler = handle_message
+    event = MessageEvent(
+        text="queued-during-startup",
+        message_type=MessageType.TEXT,
+        source=SessionSource(
+            platform=adapter.platform,
+            chat_id="room-1",
+            chat_type="group",
+            relay_invocation_id="invoke-startup",
+        ),
+    )
+    event._hermes_startup_restore_deferred = True
+    token = set_verified_actor({}, "invoke-startup", "lease-startup", 1)
+    task = asyncio.create_task(adapter._on_inbound(event))
+    await first_call.wait()
+    while adapter._active_sessions:
+        await asyncio.sleep(0)
+    reset_verified_actor(token)
+    assert not task.done()
+
+    event._hermes_startup_restore_deferred = False
+    await adapter.handle_message(event)
+    await task
+    assert calls == ["invoke-startup", "invoke-startup"]
 
 
 class _Store:
