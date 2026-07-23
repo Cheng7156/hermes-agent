@@ -60,6 +60,34 @@ def _make_runner(platform: Platform):
     return runner, adapter
 
 
+def test_root_gateway_startup_hook_receives_runner_and_platform(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        "hermes_cli.plugins.invoke_hook",
+        lambda name, **kwargs: calls.append((name, kwargs)),
+    )
+    runner, _adapter = _make_runner(Platform.WHATSAPP)
+
+    runner._notify_plugin_gateway_startup()
+
+    assert calls == [
+        (
+            "on_gateway_startup",
+            {"gateway": runner, "platforms": [Platform.WHATSAPP.value]},
+        )
+    ]
+
+
+def test_root_gateway_startup_hook_failure_is_nonfatal(monkeypatch):
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("plugin unavailable")
+
+    monkeypatch.setattr("hermes_cli.plugins.invoke_hook", fail)
+    runner, _adapter = _make_runner(Platform.WHATSAPP)
+
+    runner._notify_plugin_gateway_startup()
+
+
 @pytest.mark.asyncio
 async def test_hook_skip_short_circuits_dispatch(monkeypatch):
     """A plugin returning {'action': 'skip'} drops the message before auth."""

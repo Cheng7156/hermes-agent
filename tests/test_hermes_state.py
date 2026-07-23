@@ -6391,6 +6391,84 @@ def test_relay_observation_v2_golden_hash_and_idempotency(tmp_path):
     assert second["items"] == [{"observation_id": observation["observation_id"], "status": "duplicate"}]
 
 
+def test_relay_ignored_observation_advances_cursor_without_projection(tmp_path):
+    from hermes_state import SessionDB
+
+    db = SessionDB(tmp_path / "relay-ignore.db")
+
+    def observation(seq, text, disposition=None):
+        item = {
+            "observation_id": f"o{seq}", "conversation_id": "c1",
+            "accept_seq": seq, "conversation_seq": seq, "event_id": f"e{seq}",
+            "occurred_at": "2026-07-21T00:00:00Z",
+            "accepted_at": "2026-07-21T00:00:01Z", "addressing": {},
+            "reply_context": {}, "content": {"type": "text", "text": text}, "media": [],
+            "verified_actor": {"actor_id": "u1", "role": "participant_not_owner",
+                               "actor_kind": "human", "verified_by": "golem"},
+        }
+        if disposition:
+            item["transcript_disposition"] = disposition
+        item["payload_hash"] = db._relay_hash(item)
+        return item
+
+    ignored = observation(1, "automation noise", "ignore")
+    observed = observation(2, "useful group context")
+    batch = {"conversation_id": "c1", "first_conversation_seq": 1,
+             "last_conversation_seq": 2,
+             "payload_hashes": [ignored["payload_hash"], observed["payload_hash"]]}
+    result = db.commit_observation_batch(
+        "c1", [ignored, observed], batch_hash=db._relay_hash(batch)
+    )
+
+    assert result["durable_through_conversation_seq"] == 2
+    assert result["gaps"] == []
+    assert result["items"][0] == {"observation_id": "o1", "status": "ignored"}
+    assert [item["observation_id"] for item in db.observation_projection(
+        "c1", through_seq=2
+    )] == ["o2"]
+    with db._lock:
+        assert db._conn.execute(
+            "SELECT COUNT(*) FROM conversation_observation_tombstones WHERE observation_id='o1'"
+        ).fetchone()[0] == 1
+
+
+def test_relay_invocation_allows_bounded_lag_with_durable_current_observation(tmp_path):
+    from hermes_state import SessionDB
+
+    db = SessionDB(tmp_path / "relay-lag.db")
+
+    def observation(seq):
+        item = {
+            "observation_id": f"o{seq}", "conversation_id": "c1",
+            "accept_seq": seq, "conversation_seq": seq, "event_id": f"e{seq}",
+            "occurred_at": "2026-07-21T00:00:00Z",
+            "accepted_at": "2026-07-21T00:00:01Z", "addressing": {},
+            "reply_context": {}, "content": {"type": "text", "text": f"m{seq}"}, "media": [],
+            "verified_actor": {"actor_id": "u1", "role": "owner_of_this_agent",
+                               "actor_kind": "human", "verified_by": "golem"},
+        }
+        item["payload_hash"] = db._relay_hash(item)
+        return item
+
+    first, current = observation(1), observation(3)
+    db.commit_observation_batch("c1", [first])
+    current_commit = db.commit_observation_batch("c1", [current])
+    assert current_commit["durable_through_conversation_seq"] == 1
+    request = {
+        "type": "invoke_observation_v1", "request_id": "r-lag", "invocation_id": "i-lag",
+        "conversation_id": "c1", "current_observation_id": "o3",
+        "current_payload_hash": current["payload_hash"], "required_context_seq": 3,
+        "allow_context_lag": True, "trigger_kind": "explicit",
+        "require_visible_reply": True, "agent_session": {},
+    }
+    admission = db.admit_relay_invocation(request)
+    assert admission["status"] == "admitted"
+    assert admission["durable_through_conversation_seq"] == 1
+    assert [item["observation_id"] for item in db.observation_projection(
+        "c1", through_seq=admission["durable_through_conversation_seq"]
+    )] == ["o1"]
+
+
 def test_relay_invocation_request_id_retry_is_duplicate(tmp_path):
     from hermes_state import SessionDB
 

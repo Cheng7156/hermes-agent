@@ -108,7 +108,8 @@ def _connect() -> sqlite3.Connection:
             owner_started_at INTEGER,
             task_json TEXT,
             delivery_claim TEXT,
-            delivery_claimed_at REAL
+            delivery_claimed_at REAL,
+            delivery_error TEXT
         )"""
     )
     columns = {row[1] for row in conn.execute("PRAGMA table_info(async_delegations)")}
@@ -118,6 +119,7 @@ def _connect() -> sqlite3.Connection:
         ("task_json", "TEXT"),
         ("delivery_claim", "TEXT"),
         ("delivery_claimed_at", "REAL"),
+        ("delivery_error", "TEXT"),
     ):
         if name not in columns:
             conn.execute(f"ALTER TABLE async_delegations ADD COLUMN {name} {sql_type}")
@@ -163,7 +165,7 @@ def _prune_durable_records() -> None:
     cutoff = now - _DURABLE_RETENTION_SECONDS
     with _DB_LOCK, _connect() as conn:
         conn.execute(
-            "DELETE FROM async_delegations WHERE delivery_state='delivered' AND updated_at < ?",
+            "DELETE FROM async_delegations WHERE delivery_state IN ('delivered','discarded') AND updated_at < ?",
             (cutoff,),
         )
         terminal_count = conn.execute(
@@ -175,7 +177,7 @@ def _prune_durable_records() -> None:
                 """DELETE FROM async_delegations WHERE delegation_id IN (
                      SELECT delegation_id FROM async_delegations
                      WHERE state NOT IN ('running','finalizing')
-                     ORDER BY CASE delivery_state WHEN 'delivered' THEN 0 ELSE 1 END,
+                     ORDER BY CASE WHEN delivery_state IN ('delivered','discarded') THEN 0 ELSE 1 END,
                               updated_at ASC LIMIT ?
                    )""",
                 (excess,),
@@ -296,8 +298,29 @@ def mark_completion_delivered(delegation_id: str) -> bool:
     with _DB_LOCK, _connect() as conn:
         cur = conn.execute(
             """UPDATE async_delegations SET delivery_state='delivered', delivered_at=?, updated_at=?
-               WHERE delegation_id=? AND delivery_state!='delivered'""",
+               WHERE delegation_id=? AND delivery_state='pending'""",
             (now, now, delegation_id),
+        )
+        return cur.rowcount == 1
+
+
+def mark_completion_discarded(delegation_id: str, reason: str) -> bool:
+    """Terminally suppress a completion that cannot be injected safely.
+
+    ``delivered`` is reserved for completions accepted by a real consumer.
+    Invalid, inactive, or intentionally suppressed completion events use this
+    distinct terminal state so crash recovery does not replay them and status
+    inspection never reports a false delivery.
+    """
+    detail = str(reason or "completion discarded").strip()[:1000]
+    now = time.time()
+    with _DB_LOCK, _connect() as conn:
+        cur = conn.execute(
+            """UPDATE async_delegations SET delivery_state='discarded',
+                      delivery_error=?, updated_at=?, delivery_claim=NULL,
+                      delivery_claimed_at=NULL
+               WHERE delegation_id=? AND delivery_state='pending'""",
+            (detail, now, delegation_id),
         )
         return cur.rowcount == 1
 
@@ -375,7 +398,8 @@ def get_durable_delegation(delegation_id: str) -> Optional[Dict[str, Any]]:
     with _DB_LOCK, _connect() as conn:
         row = conn.execute(
             """SELECT origin_session, state, dispatched_at, completed_at,
-                      result_json, delivery_state, delivery_attempts
+                      result_json, delivery_state, delivery_attempts,
+                      delivery_error
                FROM async_delegations WHERE delegation_id=?""", (delegation_id,),
         ).fetchone()
     if row is None:
@@ -385,6 +409,7 @@ def get_durable_delegation(delegation_id: str) -> Optional[Dict[str, Any]]:
         "dispatched_at": row[2], "completed_at": row[3],
         "result": json.loads(row[4]) if row[4] else None,
         "delivery_state": row[5], "delivery_attempts": row[6],
+        "delivery_error": row[7],
     }
 
 

@@ -221,6 +221,9 @@ def _event_from_wire(raw: Dict[str, Any]) -> MessageEvent:
     if actor_role not in {None, "owner_of_this_agent", "participant_not_owner"}:
         actor_role = None
         actor_verified = False
+    relay_trigger_kind = str(raw.get("trigger_kind") or "").strip().lower()
+    if relay_trigger_kind not in {"ambient", "explicit", "control"}:
+        relay_trigger_kind = ""
 
     source = SessionSource(
         platform=platform_enum,
@@ -259,6 +262,7 @@ def _event_from_wire(raw: Dict[str, Any]) -> MessageEvent:
         verified_actor_allowed_capabilities=(),
         verified_actor_authorization_epoch=str(verified_actor.get("identity_epoch") or "") or None,
         relay_invocation_id=str(raw.get("relay_invocation_id") or "") or None,
+        relay_trigger_kind=relay_trigger_kind or None,
     )
     try:
         msg_type = MessageType(raw.get("message_type", "text"))
@@ -1174,6 +1178,24 @@ class WebSocketRelayTransport:
         request_id = frame.get("request_id")
         invocation_id = frame.get("invocation_id")
         try:
+            if frame.get("allow_context_lag") is True:
+                current = frame.get("current_observation")
+                if not isinstance(current, dict):
+                    raise ValueError("current_observation is required for context lag fallback")
+                if (
+                    str(current.get("observation_id") or "")
+                    != str(frame.get("current_observation_id") or "")
+                    or str(current.get("payload_hash") or "")
+                    != str(frame.get("current_payload_hash") or "")
+                    or int(current.get("conversation_seq") or 0)
+                    != int(frame.get("required_context_seq") or 0)
+                ):
+                    raise ValueError("current_observation fallback identity mismatch")
+                await asyncio.to_thread(
+                    self._observation_store().commit_observation_batch,
+                    str(frame.get("conversation_id") or ""),
+                    [current],
+                )
             admission = await asyncio.to_thread(self._observation_store().admit_relay_invocation, frame)
         except Exception as exc:  # noqa: BLE001
             logger.exception("relay invocation admission failed")
@@ -1250,8 +1272,13 @@ class WebSocketRelayTransport:
             return
         if claim.get("status") != "claimed" or self._inbound is None:
             return
+        dispatch_frame = dict(frame)
+        if frame.get("allow_context_lag") is True:
+            dispatch_frame["projection_context_seq"] = int(
+                admission.get("durable_through_conversation_seq") or 0
+            )
         self._start_invocation_task(
-            self._dispatch_claimed_invocation(dict(frame), str(invocation_id or ""), dict(claim)),
+            self._dispatch_claimed_invocation(dispatch_frame, str(invocation_id or ""), dict(claim)),
             name=f"relay-invocation-{invocation_id}",
             invocation_id=str(invocation_id or ""),
         )
@@ -1319,7 +1346,7 @@ class WebSocketRelayTransport:
                 projection = await asyncio.to_thread(
                     self._observation_store().observation_projection,
                     str(frame.get("conversation_id") or ""),
-                    through_seq=int(frame.get("required_context_seq") or 0),
+                    through_seq=int(frame.get("projection_context_seq", frame.get("required_context_seq")) or 0),
                     exclude_observation_id=current_id,
                     limit=self._observation_projection_limit,
                 )
@@ -1382,6 +1409,15 @@ class WebSocketRelayTransport:
             "media_urls": media_urls,
             "verified_actor": actor,
             "relay_invocation_id": str(invocation_id or ""),
+            # This value came from the authenticated Golem invocation frame.
+            # Keep it separate from message text/model arguments so downstream
+            # tool authorization can rely on task-local transport state.
+            "trigger_kind": (
+                str(frame.get("trigger_kind") or "explicit").strip().lower()
+                if str(frame.get("trigger_kind") or "explicit").strip().lower()
+                in {"ambient", "explicit", "control"}
+                else "ambient"
+            ),
             "source": {
                 "platform": agent_session.get("platform") or "relay",
                 "chat_id": agent_session.get("chat_id") or agent_session.get("conversation_id") or frame.get("conversation_id"),
@@ -1399,6 +1435,21 @@ class WebSocketRelayTransport:
                 "user_id": ((item.get("verified_actor") or {}).get("actor_id")),
             }} for item in projection if self._observation_text(item)
         ]
+        projection_seq = int(frame.get("projection_context_seq", frame.get("required_context_seq")) or 0)
+        required_seq = int(frame.get("required_context_seq") or 0)
+        if frame.get("allow_context_lag") is True and projection_seq < required_seq:
+            lag = {
+                "kind": "relay_context_lag_v1",
+                "durable_through_conversation_seq": projection_seq,
+                "required_context_seq": required_seq,
+                "omitted_sequence_count": required_seq - projection_seq,
+            }
+            raw_event["context"].append({
+                "text": "[Relay context lag marker]\n" + json.dumps(
+                    lag, ensure_ascii=False, sort_keys=True
+                ) + "\nRecent group observations beyond the durable cursor were omitted.",
+                "source": {"kind": "connector_context_status"},
+            })
         from gateway.relay.actor_context import reset_verified_actor, set_verified_actor
         token = set_verified_actor(
             actor, invocation_id, dispatch_token, dispatch_generation

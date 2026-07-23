@@ -1,17 +1,18 @@
 import asyncio
 import os
+from unittest.mock import AsyncMock
 
 import pytest
 
-from gateway.config import Platform
+from gateway.config import GatewayConfig, Platform
 from gateway.run import GatewayRunner
 from gateway.session import SessionContext, SessionSource
 from gateway.session_context import (
     get_session_env,
     set_session_vars,
     clear_session_vars,
-    _VAR_MAP,
-    _UNSET,
+    get_session_trigger_kind,
+    reset_session_vars,
 )
 
 
@@ -25,9 +26,7 @@ def _reset_contextvars():
     would leak into test B.  This fixture ensures each test starts clean.
     """
     yield
-    for var in _VAR_MAP.values():
-        # Can't use var.reset() without a token; just set back to sentinel.
-        var.set(_UNSET)
+    reset_session_vars()
 
 
 def test_set_session_env_sets_contextvars(monkeypatch):
@@ -62,6 +61,7 @@ def test_set_session_env_sets_contextvars(monkeypatch):
     assert get_session_env("HERMES_SESSION_USER_ID") == "123456"
     assert get_session_env("HERMES_SESSION_USER_NAME") == "alice"
     assert get_session_env("HERMES_SESSION_THREAD_ID") == "17585"
+    assert get_session_trigger_kind() == ""
 
     # os.environ should NOT be touched
     assert os.getenv("HERMES_SESSION_PLATFORM") is None
@@ -70,6 +70,24 @@ def test_set_session_env_sets_contextvars(monkeypatch):
 
     # Clean up
     runner._clear_session_env(tokens)
+
+
+def test_relay_trigger_kind_is_task_local_and_has_no_environment_fallback(monkeypatch):
+    runner = object.__new__(GatewayRunner)
+    source = SessionSource(
+        platform=Platform.RELAY,
+        chat_id="room-ambient",
+        chat_type="group",
+        user_id="wxid-owner",
+        relay_trigger_kind="ambient",
+    )
+    context = SessionContext(source=source, connected_platforms=[], home_channels={})
+    monkeypatch.setenv("HERMES_SESSION_TRIGGER_KIND_TRUSTED", "explicit")
+
+    tokens = runner._set_session_env(context)
+    assert get_session_trigger_kind() == "ambient"
+    runner._clear_session_env(tokens)
+    assert get_session_trigger_kind() == ""
 
 
 def test_session_source_uses_contextvars(monkeypatch):
@@ -167,6 +185,55 @@ def test_set_session_env_handles_missing_optional_fields():
     assert get_session_env("HERMES_SESSION_THREAD_ID") == ""
 
     runner._clear_session_env(tokens)
+
+
+@pytest.mark.asyncio
+async def test_recursive_agent_turn_rebinds_followup_sender_context():
+    """A queued/preempting group message must replace the prior sender env."""
+    runner = object.__new__(GatewayRunner)
+    runner.config = GatewayConfig()
+    runner.adapters = {}
+    runner._run_agent_inner = AsyncMock(return_value={"final_response": "ok"})
+
+    ambient_tokens = set_session_vars(
+        platform="relay",
+        chat_id="group-1",
+        user_id="ambient-user",
+        user_name="火",
+        session_key="agent:main:wechat:group:group-1",
+        session_id="ambient-session",
+        message_id="ambient-message",
+        trigger_kind="ambient",
+    )
+    try:
+        followup = SessionSource(
+            platform=Platform.RELAY,
+            chat_id="group-1",
+            chat_name="group",
+            chat_type="group",
+            user_id="explicit-user",
+            user_name="坦然",
+            message_id="explicit-message",
+            relay_trigger_kind="explicit",
+        )
+
+        await runner._run_agent(
+            message="把这个视频发给我 https://example.invalid/video",
+            context_prompt="",
+            history=[],
+            source=followup,
+            session_id="ambient-session",
+            session_key="agent:main:wechat:group:group-1",
+            _interrupt_depth=1,
+        )
+
+        assert get_session_env("HERMES_SESSION_USER_ID") == "explicit-user"
+        assert get_session_env("HERMES_SESSION_USER_NAME") == "坦然"
+        assert get_session_env("HERMES_SESSION_MESSAGE_ID") == "explicit-message"
+        assert get_session_env("HERMES_SESSION_ID") == "ambient-session"
+        assert get_session_trigger_kind() == "explicit"
+    finally:
+        clear_session_vars(ambient_tokens)
 
 
 # ---------------------------------------------------------------------------
@@ -393,4 +460,3 @@ async def test_gateway_executor_refuses_resurrection_after_shutdown():
             await runner._run_in_executor_with_context(lambda: "second")
     finally:
         runner._shutdown_executor()
-

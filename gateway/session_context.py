@@ -92,6 +92,12 @@ _SESSION_UI_SESSION_ID: ContextVar = ContextVar("HERMES_UI_SESSION_ID", default=
 _SESSION_MESSAGE_ID: ContextVar = ContextVar("HERMES_SESSION_MESSAGE_ID", default=_UNSET)
 
 _SESSION_PROFILE: ContextVar = ContextVar("HERMES_SESSION_PROFILE", default=_UNSET)
+# Trusted Relay admission class for the current turn.  This intentionally has
+# no os.environ bridge and is not part of _VAR_MAP: only the authenticated
+# transport/session binding may set it, never a subprocess or model argument.
+_SESSION_TRIGGER_KIND: ContextVar = ContextVar(
+    "HERMES_SESSION_TRIGGER_KIND_TRUSTED", default=_UNSET
+)
 
 # Whether the current session's delivery channel can route an ASYNC completion
 # back to the agent AFTER the current turn ends (i.e. wake a fresh turn).
@@ -169,6 +175,7 @@ def set_session_vars(
     cwd: str = "",
     async_delivery: bool = True,
     ui_session_id: str = "",
+    trigger_kind: str = "",
 ) -> list:
     """Set all session context variables and return reset tokens.
 
@@ -203,6 +210,7 @@ def set_session_vars(
         _SESSION_UI_SESSION_ID.set(ui_session_id),
         _SESSION_MESSAGE_ID.set(message_id),
         _SESSION_PROFILE.set(profile),
+        _SESSION_TRIGGER_KIND.set(trigger_kind),
         _SESSION_ASYNC_DELIVERY.set(bool(async_delivery)),
     ]
     try:
@@ -238,6 +246,7 @@ def clear_session_vars(tokens: list) -> None:
         _SESSION_UI_SESSION_ID,
         _SESSION_MESSAGE_ID,
         _SESSION_PROFILE,
+        _SESSION_TRIGGER_KIND,
     ):
         var.set("")
     # Reset async-delivery capability to the "never set" sentinel rather than a
@@ -289,6 +298,7 @@ def reset_session_vars() -> None:
     """
     for var in _VAR_MAP.values():
         var.set(_UNSET)
+    _SESSION_TRIGGER_KIND.set(_UNSET)
     # Reset the async-delivery capability to "never bound here" (_UNSET) for the
     # same inheritance-leak reason as the mapped vars above — see clear_session_vars,
     # which resets this var on the handler-exit path for the symmetric concern.
@@ -325,6 +335,19 @@ def get_session_env(name: str, default: str = "") -> str:
             return value
     # Fall back to os.environ for CLI, cron, and test compatibility
     return os.getenv(name, default)
+
+
+def get_session_trigger_kind() -> str:
+    """Return the trusted Relay trigger class for this task.
+
+    Unlike :func:`get_session_env`, this never falls back to ``os.environ``.
+    An unset or non-Relay context therefore has no trigger authority rather
+    than inheriting a process-global, user-controlled value.
+    """
+    value = _SESSION_TRIGGER_KIND.get()
+    if value is _UNSET:
+        return ""
+    return str(value or "").strip().lower()
 
 
 def declare_stateless_channel() -> None:

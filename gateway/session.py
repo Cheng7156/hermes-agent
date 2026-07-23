@@ -212,6 +212,10 @@ class SessionSource:
     verified_actor_allowed_capabilities: tuple[str, ...] = ()
     verified_actor_authorization_epoch: Optional[str] = None
     relay_invocation_id: Optional[str] = None
+    # Connector-authenticated admission class for this Relay turn.  Local-only
+    # like the actor fields above: it is deliberately omitted from serializers
+    # so stored/untrusted SessionSource data cannot grant tool authority.
+    relay_trigger_kind: Optional[str] = None
 
     def __post_init__(self) -> None:
         # D-Q2.5 dual-field reconciliation: `scope_id` is canonical, `guild_id`

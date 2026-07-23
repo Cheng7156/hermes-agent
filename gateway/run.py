@@ -7299,6 +7299,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             )
         return True
 
+    def _notify_plugin_gateway_startup(self) -> None:
+        """Fire the root-process plugin ownership boundary once startup wins."""
+        try:
+            from hermes_cli.plugins import invoke_hook as _invoke_plugin_hook
+            _invoke_plugin_hook(
+                "on_gateway_startup",
+                gateway=self,
+                platforms=[p.value for p in self.adapters.keys()],
+            )
+        except Exception:
+            logger.warning("on_gateway_startup plugin hook failed", exc_info=True)
+
     async def start(self) -> bool:
         """
         Start the gateway and all configured platform adapters.
@@ -7894,6 +7906,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     self._loop_heartbeat_task.add_done_callback(_bg.discard)
         except Exception:
             logger.debug("Failed to start gateway loop heartbeat", exc_info=True)
+
+        # Plugin process-owner lifecycle. Plugin register() also runs in
+        # subagents and other helper processes, so process-wide ownership and
+        # reconciliation must happen at this explicit root Gateway boundary.
+        self._notify_plugin_gateway_startup()
 
         # Emit gateway:startup hook
         hook_count = len(self.hooks.loaded_hooks)
@@ -16385,8 +16402,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             user_id=str(context.source.user_id) if context.source.user_id else "",
             user_name=str(context.source.user_name) if context.source.user_name else "",
             session_key=context.session_key,
+            session_id=context.session_id,
             message_id=str(context.source.message_id) if context.source.message_id else "",
             profile=getattr(context.source, "profile", "") or "",
+            trigger_kind=getattr(context.source, "relay_trigger_kind", "") or "",
             async_delivery=_async_delivery,
         )
 
@@ -18766,6 +18785,22 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         multiplexing is off this is a transparent pass-through — zero behavior
         change for single-profile gateways.
         """
+        # A busy-session follow-up is drained in-band by the original gateway
+        # task.  The outer handler bound session_context to the first message,
+        # so without this rebind a queued/preempting message from another group
+        # member would execute its tools with the previous sender's identity.
+        # That is both a routing bug and correctly rejected by relay capability
+        # authorization (for example, Golem's active-run principal check).
+        # Rebind at the actual agent-turn boundary so every tool call and
+        # background delegation sees the source belonging to this turn.  The
+        # outer handler still owns final cleanup via _clear_session_env().
+        if _interrupt_depth > 0:
+            self._bind_agent_turn_session_context(
+                source=source,
+                session_key=session_key,
+                session_id=session_id,
+            )
+
         _relay_token = None
         _relay_invocation_id = getattr(source, "relay_invocation_id", None)
         if _relay_invocation_id:
@@ -18802,6 +18837,25 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             if _relay_token is not None:
                 from gateway.relay.actor_context import reset_verified_actor
                 reset_verified_actor(_relay_token)
+
+    def _bind_agent_turn_session_context(
+        self,
+        *,
+        source: SessionSource,
+        session_key: Optional[str],
+        session_id: Optional[str],
+    ) -> None:
+        """Bind session variables for an in-band follow-up agent turn.
+
+        ``_handle_message_with_agent`` binds the initial inbound event before
+        entering ``_run_agent``.  Interrupt/queue follow-ups recurse through
+        ``_run_agent`` in the same asyncio task, so they must explicitly move
+        the task-local context to the follow-up source before tools run.
+        """
+        context = build_session_context(source, self.config)
+        context.session_key = session_key or ""
+        context.session_id = session_id or ""
+        self._set_session_env(context)
 
     def _profile_name_for_source(self, source: SessionSource) -> Optional[str]:
         """Resolve the profile name for an inbound source via configured routes.

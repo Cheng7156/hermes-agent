@@ -163,6 +163,13 @@ VALID_HOOKS: Set[str] = {
     "on_session_reset",
     "subagent_start",
     "subagent_stop",
+    # Fired once by the root GatewayRunner after platform startup has
+    # completed. Unlike plugin register(), this hook is never invoked merely
+    # because a worker/subagent process discovers plugins. Plugins that own a
+    # remote producer lease or perform process-wide reconciliation must use
+    # this boundary instead of doing that work at import/register time.
+    # Kwargs: gateway: GatewayRunner, platforms: list[str].
+    "on_gateway_startup",
     # Gateway pre-dispatch hook. Fired once per incoming MessageEvent
     # after the internal-event guard but BEFORE auth/pairing and agent
     # dispatch. Plugins may return a dict to influence flow:

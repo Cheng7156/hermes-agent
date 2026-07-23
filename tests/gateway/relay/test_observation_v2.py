@@ -651,6 +651,7 @@ async def test_invoke_maps_media_and_owner_trusted_command():
     assert event.text == "/reset"
     assert event.message_type is MessageType.PHOTO
     assert event.media_urls == ["file:///tmp/image.png"]
+    assert event.source.relay_trigger_kind == "control"
 
 
 @pytest.mark.asyncio

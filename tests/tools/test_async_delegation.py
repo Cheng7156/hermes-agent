@@ -323,6 +323,35 @@ assert ad.mark_completion_delivered({delegation_id!r})
     assert probe.stdout.strip().splitlines()[-1] == "0"
 
 
+def test_discarded_completion_is_terminal_without_false_delivery(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    record = {
+        "delegation_id": "deleg_discarded",
+        "session_key": "owner",
+        "origin_ui_session_id": "",
+        "parent_session_id": None,
+        "dispatched_at": 1.0,
+    }
+    ad._persist_dispatch(record)
+    ad._persist_completion(
+        {
+            "delegation_id": "deleg_discarded",
+            "status": "completed",
+            "completed_at": 2.0,
+        },
+        {"status": "completed", "summary": "must not be injected"},
+    )
+
+    assert ad.mark_completion_discarded(
+        "deleg_discarded", "ticket is inactive"
+    )
+    assert ad.restore_undelivered_completions(queue.Queue()) == 0
+    stored = ad.get_durable_delegation("deleg_discarded")
+    assert stored["delivery_state"] == "discarded"
+    assert stored["delivery_error"] == "ticket is inactive"
+    assert not ad.mark_completion_delivered("deleg_discarded")
+
+
 def test_submit_failure_removes_durable_running_record(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
 
@@ -871,5 +900,4 @@ def test_gateway_cli_origin_event_left_unrouted():
     evt = _make_async_evt(session_key="")
     runner._enrich_async_delegation_routing(evt)
     assert "platform" not in evt
-
 

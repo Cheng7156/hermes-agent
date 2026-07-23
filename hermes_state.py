@@ -4577,6 +4577,11 @@ class SessionDB:
                 if supplied_payload_hash and supplied_payload_hash != payload_hash:
                     raise ValueError("payload_hash conflict")
                 payload_json = self._relay_canonical_json(raw)
+                transcript_disposition = str(
+                    raw.get("transcript_disposition") or "observe"
+                ).strip().lower()
+                if transcript_disposition not in {"observe", "ignore"}:
+                    raise ValueError("invalid transcript_disposition")
                 existing = conn.execute(
                     """SELECT observation_id, conversation_id, conversation_seq, payload_hash
                        FROM conversation_observations
@@ -4598,6 +4603,16 @@ class SessionDB:
                             or existing["payload_hash"] != payload_hash):
                         raise ValueError("observation identity/hash conflict")
                     items.append({"observation_id": observation_id, "status": "duplicate"})
+                    highest = max(highest, conversation_seq)
+                    continue
+                if transcript_disposition == "ignore":
+                    conn.execute(
+                        """INSERT INTO conversation_observation_tombstones
+                           (conversation_id, conversation_seq, observation_id, payload_hash, retired_at)
+                           VALUES (?, ?, ?, ?, ?)""",
+                        (conversation_id, conversation_seq, observation_id, payload_hash, now),
+                    )
+                    items.append({"observation_id": observation_id, "status": "ignored"})
                     highest = max(highest, conversation_seq)
                     continue
                 conn.execute(
@@ -4626,8 +4641,12 @@ class SessionDB:
             durable = int(row["durable_through_conversation_seq"]) if row else 0
             highest = max(highest, int(row["highest_seen_conversation_seq"]) if row else 0)
             while conn.execute(
-                "SELECT 1 FROM conversation_observations WHERE conversation_id = ? AND conversation_seq = ?",
-                (conversation_id, durable + 1),
+                """SELECT 1 FROM conversation_observations
+                   WHERE conversation_id = ? AND conversation_seq = ?
+                   UNION ALL
+                   SELECT 1 FROM conversation_observation_tombstones
+                   WHERE conversation_id = ? AND conversation_seq = ? LIMIT 1""",
+                (conversation_id, durable + 1, conversation_id, durable + 1),
             ).fetchone() is not None:
                 durable += 1
             conn.execute(
@@ -4642,8 +4661,13 @@ class SessionDB:
             )
             gaps = [] if highest <= durable else list(range(durable + 1, min(highest, durable + 128) + 1))
             present = {r[0] for r in conn.execute(
-                "SELECT conversation_seq FROM conversation_observations WHERE conversation_id=? AND conversation_seq>? AND conversation_seq<=?",
-                (conversation_id, durable, min(highest, durable + 128)),
+                """SELECT conversation_seq FROM conversation_observations
+                   WHERE conversation_id=? AND conversation_seq>? AND conversation_seq<=?
+                   UNION
+                   SELECT conversation_seq FROM conversation_observation_tombstones
+                   WHERE conversation_id=? AND conversation_seq>? AND conversation_seq<=?""",
+                (conversation_id, durable, min(highest, durable + 128),
+                 conversation_id, durable, min(highest, durable + 128)),
             ).fetchall()}
             gaps = [seq for seq in gaps if seq not in present]
             self._maybe_prune_relay_v2_retention(conn, now)
@@ -4683,6 +4707,11 @@ class SessionDB:
         required = int(request.get("required_context_seq") or 0)
 
         def _do(conn):
+            cursor = conn.execute(
+                "SELECT durable_through_conversation_seq FROM observation_cursors WHERE conversation_id=?",
+                (conversation_id,),
+            ).fetchone()
+            durable = int(cursor["durable_through_conversation_seq"]) if cursor else 0
             existing = conn.execute(
                 "SELECT request_hash, state, result_json, proposal_id FROM relay_invocations WHERE invocation_id=?",
                 (invocation_id,),
@@ -4691,6 +4720,7 @@ class SessionDB:
                 if existing["request_hash"] != request_hash:
                     return {"status": "conflict", "state": existing["state"]}
                 return {"status": "duplicate", "state": existing["state"],
+                        "durable_through_conversation_seq": durable,
                         "result": json.loads(existing["result_json"]) if existing["result_json"] else None,
                         "proposal_id": existing["proposal_id"]}
             tombstone = conn.execute(
@@ -4708,12 +4738,8 @@ class SessionDB:
                     "result_hash": tombstone["result_hash"],
                     "error": tombstone["error"],
                 }
-            cursor = conn.execute(
-                "SELECT durable_through_conversation_seq FROM observation_cursors WHERE conversation_id=?",
-                (conversation_id,),
-            ).fetchone()
-            durable = int(cursor["durable_through_conversation_seq"]) if cursor else 0
-            if durable < required:
+            allow_context_lag = request.get("allow_context_lag") is True
+            if durable < required and not allow_context_lag:
                 return {"status": "context_not_ready", "durable_through_conversation_seq": durable}
             current_id = request.get("current_observation_id")
             current_hash = str(request.get("current_payload_hash") or "")
