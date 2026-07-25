@@ -877,6 +877,18 @@ CREATE TABLE IF NOT EXISTS compression_locks (
     expires_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS request_projection_checkpoints (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    covered_messages INTEGER NOT NULL,
+    prefix_fingerprint TEXT NOT NULL,
+    prefix_start_anchor TEXT,
+    prefix_end_anchor TEXT,
+    summary TEXT NOT NULL,
+    config_signature TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS async_delegations (
     delegation_id TEXT PRIMARY KEY,
     origin_session TEXT NOT NULL,
@@ -2904,6 +2916,64 @@ class SessionDB:
                 "UPDATE sessions SET model_config = ?, model = COALESCE(?, model) WHERE id = ?",
                 (model_config_json, model, session_id),
             )
+        self._execute_write(_do)
+
+    def get_request_projection_checkpoint(
+        self,
+        session_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Load the API-only bounded-history checkpoint for a session."""
+        if not session_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM request_projection_checkpoints WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def upsert_request_projection_checkpoint(
+        self,
+        session_id: str,
+        *,
+        covered_messages: int,
+        prefix_fingerprint: str,
+        prefix_start_anchor: Optional[str] = None,
+        prefix_end_anchor: Optional[str] = None,
+        summary: str,
+        config_signature: str,
+    ) -> None:
+        """Persist a ready bounded-history checkpoint outside the transcript."""
+        now = time.time()
+
+        def _do(conn):
+            conn.execute(
+                """INSERT INTO request_projection_checkpoints (
+                       session_id, covered_messages, prefix_fingerprint,
+                       prefix_start_anchor, prefix_end_anchor, summary,
+                       config_signature, created_at, updated_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(session_id) DO UPDATE SET
+                       covered_messages = excluded.covered_messages,
+                       prefix_fingerprint = excluded.prefix_fingerprint,
+                       prefix_start_anchor = excluded.prefix_start_anchor,
+                       prefix_end_anchor = excluded.prefix_end_anchor,
+                       summary = excluded.summary,
+                       config_signature = excluded.config_signature,
+                       updated_at = excluded.updated_at""",
+                (
+                    session_id,
+                    max(0, int(covered_messages)),
+                    _scrub_surrogates(prefix_fingerprint),
+                    _scrub_surrogates(prefix_start_anchor),
+                    _scrub_surrogates(prefix_end_anchor),
+                    _scrub_surrogates(summary),
+                    _scrub_surrogates(config_signature),
+                    now,
+                    now,
+                ),
+            )
+
         self._execute_write(_do)
 
     def update_system_prompt(self, session_id: str, system_prompt: str) -> None:

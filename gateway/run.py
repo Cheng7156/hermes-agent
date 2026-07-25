@@ -21048,6 +21048,60 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 if _persist_user_timestamp_override is not None:
                     _conversation_kwargs["persist_user_timestamp"] = _persist_user_timestamp_override
                 result = agent.run_conversation(_api_run_message, **_conversation_kwargs)
+                _prepare_request_projection_checkpoint = getattr(
+                    agent.context_compressor,
+                    "maybe_prepare_request_projection_checkpoint",
+                    None,
+                )
+                if (
+                    getattr(
+                        agent,
+                        "_request_projection_bounded_history_enabled",
+                        False,
+                    )
+                    and callable(_prepare_request_projection_checkpoint)
+                ):
+                    try:
+                        _prepare_request_projection_checkpoint(
+                            result.get("messages") or [],
+                            prompt_tokens=getattr(
+                                agent,
+                                "_last_request_projection_source_tokens",
+                                0,
+                            ),
+                            trigger_tokens=getattr(
+                                agent,
+                                "_request_projection_trigger_tokens",
+                                50_000,
+                            ),
+                            tail_messages=getattr(
+                                agent,
+                                "_request_projection_history_tail_messages",
+                                40,
+                            ),
+                            tail_tokens=getattr(
+                                agent,
+                                "_request_projection_history_tail_tokens",
+                                4_000,
+                            ),
+                            summary_max_tokens=getattr(
+                                agent,
+                                "_request_projection_checkpoint_max_tokens",
+                                2_000,
+                            ),
+                            refresh_ratio=getattr(
+                                agent,
+                                "_request_projection_checkpoint_refresh_ratio",
+                                1.5,
+                            ),
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Request projection checkpoint preparation failed open "
+                            "session=%s",
+                            session_id or "-",
+                            exc_info=True,
+                        )
                 _prepare_relay_checkpoint = getattr(
                     agent.context_compressor,
                     "maybe_prepare_relay_checkpoint",

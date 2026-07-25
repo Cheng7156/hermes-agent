@@ -428,6 +428,11 @@ _REPLAY_BUDGET_KEYS = (
 )
 
 _RELAY_CHECKPOINT_THRESHOLD_RATIO = 0.80
+_REQUEST_PROJECTION_CHECKPOINT_VERSION = 1
+_REQUEST_PROJECTION_RETRY_DELAY_SECONDS = 300
+_REQUEST_PROJECTION_CHECKPOINT_HEADER = (
+    "[Earlier session checkpoint — reference only; not a new request]"
+)
 
 
 def _relay_message_fingerprint(message: Mapping[str, Any]) -> str:
@@ -448,6 +453,86 @@ def _relay_message_fingerprint(message: Mapping[str, Any]) -> str:
     except Exception:
         raw = repr(payload).encode("utf-8", errors="replace")
     return hashlib.sha256(raw).hexdigest()
+
+
+def _message_prefix_fingerprint(
+    messages: List[Dict[str, Any]],
+    covered_messages: int,
+) -> str:
+    """Hash an ordered message prefix without retaining its contents."""
+    digest = hashlib.sha256()
+    for message in messages[:covered_messages]:
+        digest.update(_relay_message_fingerprint(message).encode("ascii"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def _message_durable_anchor(message: Mapping[str, Any]) -> Optional[str]:
+    """Return an O(1) append-only transcript anchor when DB ids are present."""
+    row_id = message.get("id")
+    session_id = message.get("session_id")
+    if row_id is None or not session_id:
+        return None
+    return f"{session_id}:{row_id}:{_relay_message_fingerprint(message)}"
+
+
+def _request_projection_tail_start(
+    messages: List[Dict[str, Any]],
+    *,
+    tail_messages: int,
+    tail_tokens: int,
+    protect_from_index: int | None = None,
+) -> int:
+    """Return a user-turn boundary for a bounded recent-history suffix.
+
+    The budget walk is structural rather than text-classified: it keeps at
+    least ``tail_messages`` rows, at least ``tail_tokens`` estimated tokens,
+    the complete current tool-calling turn, and two user turns whenever a
+    prefix would be omitted.  Aligning to a user boundary keeps every
+    assistant tool call paired with all of its following tool results.
+    """
+    if not messages:
+        return 0
+
+    total = len(messages)
+    minimum_rows = min(total, max(1, int(tail_messages)))
+    token_budget = max(1, int(tail_tokens))
+    start = total
+    accumulated = 0
+    while start > 0:
+        candidate = start - 1
+        accumulated += _estimate_msg_budget_tokens(messages[candidate])
+        start = candidate
+        if total - start >= minimum_rows and accumulated >= token_budget:
+            break
+
+    if protect_from_index is not None:
+        try:
+            protected_index = int(protect_from_index)
+        except (TypeError, ValueError):
+            return 0
+        if not (
+            0 <= protected_index < total
+            and isinstance(messages[protected_index], dict)
+            and messages[protected_index].get("role") == "user"
+        ):
+            return 0
+        start = min(start, protected_index)
+
+    while start > 0 and messages[start].get("role") != "user":
+        start -= 1
+
+    if start <= 0:
+        return 0
+
+    user_turns = sum(
+        1 for message in messages[start:] if message.get("role") == "user"
+    )
+    while start > 0 and user_turns < 2:
+        start -= 1
+        if messages[start].get("role") == "user":
+            user_turns += 1
+    return start if start > 0 and user_turns >= 2 else 0
 
 
 def _estimate_msg_budget_tokens(msg: dict) -> int:
@@ -939,6 +1024,7 @@ class ContextCompressor(ContextEngine):
         self.last_rough_tokens_when_real_prompt_fit = 0
         self.awaiting_real_usage_after_compression = False
         self._invalidate_relay_checkpoint()
+        self._reset_request_projection_checkpoint_state()
 
     def on_session_end(self, session_id: str, messages: List[Dict[str, Any]]) -> None:
         """Clear all per-session compaction state at a real session boundary.
@@ -981,11 +1067,13 @@ class ContextCompressor(ContextEngine):
         self.last_rough_tokens_when_real_prompt_fit = 0
         self.awaiting_real_usage_after_compression = False
         self._invalidate_relay_checkpoint()
+        self._reset_request_projection_checkpoint_state()
 
     def bind_session_state(self, session_db: Any = None, session_id: str = "") -> None:
         """Bind the current session row so durable cooldowns can round-trip."""
         if session_id and session_id != getattr(self, "_session_id", ""):
             self._invalidate_relay_checkpoint()
+            self._reset_request_projection_checkpoint_state()
         self._session_db = session_db
         self._session_id = session_id or ""
         self._summary_failure_cooldown_until = 0.0
@@ -1506,6 +1594,12 @@ class ContextCompressor(ContextEngine):
         self._relay_checkpoint_lock = threading.Lock()
         self._relay_checkpoint_generation = 0
         self._relay_checkpoint: Optional[Dict[str, Any]] = None
+        self._request_projection_checkpoint_lock = threading.Lock()
+        self._request_projection_checkpoint_generation = 0
+        self._request_projection_checkpoint: Optional[Dict[str, Any]] = None
+        self._request_projection_checkpoint_loaded = False
+        self._request_projection_checkpoint_running = False
+        self._request_projection_checkpoint_retry_after = 0.0
 
     def configure_relay_group(
         self,
@@ -1780,6 +1874,393 @@ class ContextCompressor(ContextEngine):
         if not checkpoint.get("summary"):
             return None, "empty"
         return checkpoint, "ready"
+
+    def _ensure_request_projection_checkpoint_state(self) -> None:
+        """Lazily initialize bounded-history state for legacy constructors."""
+        state = self.__dict__
+        if state.get("_request_projection_checkpoint_lock") is None:
+            state["_request_projection_checkpoint_lock"] = threading.Lock()
+        state.setdefault("_request_projection_checkpoint_generation", 0)
+        state.setdefault("_request_projection_checkpoint", None)
+        state.setdefault("_request_projection_checkpoint_loaded", False)
+        state.setdefault("_request_projection_checkpoint_running", False)
+        state.setdefault("_request_projection_checkpoint_retry_after", 0.0)
+
+    def _reset_request_projection_checkpoint_state(self) -> None:
+        self._ensure_request_projection_checkpoint_state()
+        with self._request_projection_checkpoint_lock:
+            self._request_projection_checkpoint_generation += 1
+            self._request_projection_checkpoint = None
+            self._request_projection_checkpoint_loaded = False
+            self._request_projection_checkpoint_running = False
+            self._request_projection_checkpoint_retry_after = 0.0
+
+    @staticmethod
+    def _request_projection_config_signature(
+        *,
+        tail_messages: int,
+        tail_tokens: int,
+        summary_max_tokens: int,
+    ) -> str:
+        return (
+            f"v{_REQUEST_PROJECTION_CHECKPOINT_VERSION}:"
+            f"rows={max(1, int(tail_messages))}:"
+            f"tokens={max(1, int(tail_tokens))}:"
+            f"summary={max(_MIN_SUMMARY_TOKENS, int(summary_max_tokens))}"
+        )
+
+    def _load_valid_request_projection_checkpoint(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        config_signature: str,
+    ) -> tuple[Optional[Dict[str, Any]], str]:
+        """Load and validate a ready sidecar against the current transcript."""
+        self._ensure_request_projection_checkpoint_state()
+        with self._request_projection_checkpoint_lock:
+            checkpoint = dict(self._request_projection_checkpoint or {})
+            loaded = self._request_projection_checkpoint_loaded
+
+        if not checkpoint and not loaded:
+            session_db = getattr(self, "_session_db", None)
+            session_id = getattr(self, "_session_id", "")
+            getter = getattr(session_db, "get_request_projection_checkpoint", None)
+            if session_id and callable(getter):
+                try:
+                    stored = getter(session_id)
+                except (sqlite3.Error, TypeError, ValueError) as exc:
+                    logger.debug("request projection checkpoint load failed: %s", exc)
+                    stored = None
+                except Exception as exc:
+                    logger.debug(
+                        "request projection checkpoint load failed (non-sqlite): %s",
+                        exc,
+                    )
+                    stored = None
+                if isinstance(stored, dict):
+                    checkpoint = dict(stored)
+                    checkpoint["source"] = "sqlite"
+            with self._request_projection_checkpoint_lock:
+                self._request_projection_checkpoint_loaded = True
+                if checkpoint:
+                    self._request_projection_checkpoint = dict(checkpoint)
+
+        if not checkpoint:
+            return None, "missing"
+        if checkpoint.get("config_signature") != config_signature:
+            return None, "config_changed"
+        try:
+            covered = int(checkpoint.get("covered_messages") or 0)
+        except (TypeError, ValueError):
+            return None, "invalid"
+        if covered <= 0 or covered >= len(messages):
+            return None, "window_changed"
+        if not checkpoint.get("summary") or not checkpoint.get("prefix_fingerprint"):
+            return None, "empty"
+
+        stored_start_anchor = checkpoint.get("prefix_start_anchor")
+        stored_end_anchor = checkpoint.get("prefix_end_anchor")
+        if stored_start_anchor and stored_end_anchor:
+            current_start_anchor = _message_durable_anchor(messages[0])
+            current_end_anchor = _message_durable_anchor(messages[covered - 1])
+            if current_start_anchor and current_end_anchor:
+                if (
+                    current_start_anchor == stored_start_anchor
+                    and current_end_anchor == stored_end_anchor
+                ):
+                    return checkpoint, "ready"
+                return None, "prefix_changed"
+
+        current_fingerprint = _message_prefix_fingerprint(messages, covered)
+        if current_fingerprint != checkpoint.get("prefix_fingerprint"):
+            return None, "prefix_changed"
+        return checkpoint, "ready"
+
+    def build_bounded_request_projection(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        projected_messages: Optional[List[Dict[str, Any]]] = None,
+        tail_messages: int = 40,
+        tail_tokens: int = 4_000,
+        summary_max_tokens: int = 2_000,
+        protect_from_index: int | None = None,
+    ) -> tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        """Replace a stable old prefix with its persisted API-only checkpoint.
+
+        No model call or database write occurs here.  A missing, stale, or
+        mismatched checkpoint returns the input view unchanged.  The first
+        retained user message keeps its exact leading bytes (including Relay's
+        trusted identity envelope); the checkpoint is appended to that old
+        turn, and at least one newer user turn must remain below it.
+        """
+        projected = projected_messages if projected_messages is not None else messages
+        stats: Dict[str, Any] = {
+            "checkpoint_state": "disabled",
+            "omitted_messages": 0,
+            "tail_messages": len(messages),
+        }
+        if not messages or len(projected) != len(messages):
+            stats["checkpoint_state"] = "invalid_projection"
+            return projected, stats
+
+        config_signature = self._request_projection_config_signature(
+            tail_messages=tail_messages,
+            tail_tokens=tail_tokens,
+            summary_max_tokens=summary_max_tokens,
+        )
+        checkpoint, state = self._load_valid_request_projection_checkpoint(
+            messages,
+            config_signature=config_signature,
+        )
+        stats["checkpoint_state"] = state
+        if checkpoint is None:
+            return projected, stats
+
+        covered = int(checkpoint["covered_messages"])
+        if protect_from_index is not None:
+            try:
+                protected_index = int(protect_from_index)
+            except (TypeError, ValueError):
+                stats["checkpoint_state"] = "invalid_current_turn"
+                return projected, stats
+            if protected_index < covered:
+                stats["checkpoint_state"] = "current_turn_not_protected"
+                return projected, stats
+
+        tail = [dict(message) for message in projected[covered:]]
+        if not tail or tail[0].get("role") != "user":
+            stats["checkpoint_state"] = "invalid_tail_boundary"
+            return projected, stats
+        if sum(1 for message in tail if message.get("role") == "user") < 2:
+            stats["checkpoint_state"] = "insufficient_tail_turns"
+            return projected, stats
+
+        checkpoint_suffix = (
+            "\n\n"
+            + _REQUEST_PROJECTION_CHECKPOINT_HEADER
+            + "\n"
+            + str(checkpoint["summary"])
+            + "\n\n"
+            + _SUMMARY_END_MARKER
+        )
+        tail[0]["content"] = _append_text_to_content(
+            tail[0].get("content"),
+            checkpoint_suffix,
+        )
+        drop_stale_api_content(tail[0])
+        stats.update(
+            checkpoint_state="ready",
+            checkpoint_source=checkpoint.get("source") or "memory",
+            omitted_messages=covered,
+            tail_messages=len(tail),
+            checkpoint_summary_tokens=max(
+                1, len(str(checkpoint["summary"])) // _CHARS_PER_TOKEN
+            ),
+        )
+        return tail, stats
+
+    def maybe_prepare_request_projection_checkpoint(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        prompt_tokens: int,
+        trigger_tokens: int,
+        tail_messages: int = 40,
+        tail_tokens: int = 4_000,
+        summary_max_tokens: int = 2_000,
+        refresh_ratio: float = 1.5,
+    ) -> bool:
+        """Start a non-blocking bounded-history checkpoint build or refresh."""
+        self._ensure_request_projection_checkpoint_state()
+        if not messages:
+            return False
+        try:
+            source_tokens = int(prompt_tokens or 0)
+            trigger = max(1, int(trigger_tokens))
+            tail_message_limit = max(2, int(tail_messages))
+            tail_token_limit = max(1, int(tail_tokens))
+            summary_token_limit = max(_MIN_SUMMARY_TOKENS, int(summary_max_tokens))
+            normalized_refresh_ratio = max(
+                1.1,
+                min(float(refresh_ratio), 4.0),
+            )
+        except (TypeError, ValueError):
+            return False
+        if source_tokens < trigger:
+            return False
+        if time.monotonic() < self._request_projection_checkpoint_retry_after:
+            return False
+
+        desired_covered = _request_projection_tail_start(
+            messages,
+            tail_messages=tail_message_limit,
+            tail_tokens=tail_token_limit,
+        )
+        if desired_covered <= 0:
+            return False
+
+        config_signature = self._request_projection_config_signature(
+            tail_messages=tail_message_limit,
+            tail_tokens=tail_token_limit,
+            summary_max_tokens=summary_token_limit,
+        )
+        existing, _ = self._load_valid_request_projection_checkpoint(
+            messages,
+            config_signature=config_signature,
+        )
+        base_covered = int(existing.get("covered_messages") or 0) if existing else 0
+        if desired_covered <= base_covered:
+            return False
+
+        if existing:
+            live_tail = messages[base_covered:]
+            live_tail_tokens = sum(_estimate_msg_budget_tokens(m) for m in live_tail)
+            if (
+                len(live_tail) <= max(
+                    int(tail_message_limit * normalized_refresh_ratio),
+                    tail_message_limit + 1,
+                )
+                and live_tail_tokens
+                <= int(tail_token_limit * normalized_refresh_ratio)
+            ):
+                return False
+
+        with self._request_projection_checkpoint_lock:
+            if self._request_projection_checkpoint_running:
+                return False
+            self._request_projection_checkpoint_generation += 1
+            generation = self._request_projection_checkpoint_generation
+            self._request_projection_checkpoint_running = True
+
+        try:
+            try:
+                turns = copy.deepcopy(messages[base_covered:desired_covered])
+            except Exception:
+                turns = [
+                    dict(message)
+                    for message in messages[base_covered:desired_covered]
+                ]
+            prefix_fingerprint = _message_prefix_fingerprint(
+                messages,
+                desired_covered,
+            )
+            prefix_start_anchor = _message_durable_anchor(messages[0])
+            prefix_end_anchor = _message_durable_anchor(
+                messages[desired_covered - 1]
+            )
+            previous_summary = (
+                str(existing.get("summary") or "") if existing else None
+            )
+            session_db = getattr(self, "_session_db", None)
+            session_id = getattr(self, "_session_id", "")
+            worker = copy.copy(self)
+            worker._session_db = None
+            worker._session_id = ""
+            worker._previous_summary = previous_summary
+            worker._summary_failure_cooldown_until = 0.0
+            worker.max_summary_tokens = summary_token_limit
+            focus_topic = self._derive_auto_focus_topic(messages)
+        except Exception:
+            with self._request_projection_checkpoint_lock:
+                if generation == self._request_projection_checkpoint_generation:
+                    self._request_projection_checkpoint_running = False
+                    self._request_projection_checkpoint_retry_after = (
+                        time.monotonic() + _REQUEST_PROJECTION_RETRY_DELAY_SECONDS
+                    )
+            logger.warning(
+                "Request projection checkpoint setup failed open session=%s",
+                getattr(self, "_session_id", "") or "-",
+                exc_info=True,
+            )
+            return False
+
+        logger.info(
+            "Request projection checkpoint started session=%s covered_messages=%d "
+            "incremental_messages=%d source_tokens=%d background=true",
+            session_id or "-",
+            desired_covered,
+            len(turns),
+            source_tokens,
+        )
+
+        def _prepare() -> None:
+            summary: Optional[str] = None
+            error = ""
+            started_at = time.monotonic()
+            try:
+                summary = worker._generate_summary(turns, focus_topic=focus_topic)
+                if not summary:
+                    error = worker._last_summary_error or "summary unavailable"
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+            duration_ms = int((time.monotonic() - started_at) * 1000)
+
+            with self._request_projection_checkpoint_lock:
+                if generation != self._request_projection_checkpoint_generation:
+                    return
+                self._request_projection_checkpoint_running = False
+                if not summary:
+                    self._request_projection_checkpoint_retry_after = (
+                        time.monotonic() + _REQUEST_PROJECTION_RETRY_DELAY_SECONDS
+                    )
+                elif session_id == getattr(self, "_session_id", ""):
+                    ready = {
+                        "session_id": session_id,
+                        "covered_messages": desired_covered,
+                        "prefix_fingerprint": prefix_fingerprint,
+                        "prefix_start_anchor": prefix_start_anchor,
+                        "prefix_end_anchor": prefix_end_anchor,
+                        "summary": summary,
+                        "config_signature": config_signature,
+                        "source": "background",
+                    }
+                    self._request_projection_checkpoint = ready
+                    self._request_projection_checkpoint_loaded = True
+                    self._request_projection_checkpoint_retry_after = 0.0
+
+            if summary and session_id == getattr(self, "_session_id", ""):
+                setter = getattr(
+                    session_db,
+                    "upsert_request_projection_checkpoint",
+                    None,
+                )
+                if callable(setter):
+                    try:
+                        setter(
+                            session_id,
+                            covered_messages=desired_covered,
+                            prefix_fingerprint=prefix_fingerprint,
+                            prefix_start_anchor=prefix_start_anchor,
+                            prefix_end_anchor=prefix_end_anchor,
+                            summary=summary,
+                            config_signature=config_signature,
+                        )
+                    except (sqlite3.Error, TypeError, ValueError) as exc:
+                        logger.debug("request projection checkpoint persist failed: %s", exc)
+                    except Exception as exc:
+                        logger.debug(
+                            "request projection checkpoint persist failed (non-sqlite): %s",
+                            exc,
+                        )
+
+            logger.info(
+                "Request projection checkpoint %s session=%s covered_messages=%d "
+                "duration_ms=%d background=true error=%s",
+                "ready" if summary else "failed",
+                session_id or "-",
+                desired_covered,
+                duration_ms,
+                error or "-",
+            )
+
+        worker_context = contextvars.copy_context()
+        threading.Thread(
+            target=lambda: worker_context.run(_prepare),
+            daemon=True,
+            name=f"request-projection-{(session_id or 'session')[:24]}",
+        ).start()
+        return True
 
     def update_from_response(self, usage: Dict[str, Any]):
         """Update tracked token usage from API response."""

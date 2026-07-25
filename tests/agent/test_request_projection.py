@@ -1,10 +1,14 @@
 import copy
 import logging
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from agent.context_compressor import ContextCompressor
 from agent.conversation_loop import _maybe_build_request_projection
+from agent.relay_context import current_relay_observation
+from hermes_state import SessionDB
 
 
 def _compressor() -> ContextCompressor:
@@ -202,10 +206,381 @@ def _projection_agent(compressor, *, trigger_tokens: int = 1):
         _request_projection_protect_tail_messages=2,
         _request_projection_protect_tail_tokens=1,
         _request_projection_safe_tools_only=True,
+        _request_projection_bounded_history_enabled=False,
+        _request_projection_shadow_mode=False,
+        _request_projection_history_tail_messages=4,
+        _request_projection_history_tail_tokens=1,
+        _request_projection_checkpoint_max_tokens=2_000,
+        _request_projection_checkpoint_refresh_ratio=1.5,
         context_compressor=compressor,
         session_id="projection-test-session",
         tools=[],
     )
+
+
+def _conversation_turns(count: int) -> list[dict]:
+    messages = []
+    for idx in range(count):
+        messages.extend([
+            {"role": "user", "content": f"question {idx}"},
+            {"role": "assistant", "content": f"answer {idx}"},
+        ])
+    return messages
+
+
+def _wait_for_checkpoint(db: SessionDB, session_id: str) -> dict:
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        checkpoint = db.get_request_projection_checkpoint(session_id)
+        if checkpoint:
+            return checkpoint
+        time.sleep(0.01)
+    raise AssertionError("request projection checkpoint was not persisted")
+
+
+def test_bounded_checkpoint_persists_and_projects_without_mutating_history(
+    tmp_path,
+    monkeypatch,
+):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    db.create_session("projection-session", "relay")
+    compressor = _compressor()
+    compressor.bind_session_state(db, "projection-session")
+    messages = _conversation_turns(6)
+    original = copy.deepcopy(messages)
+    generated = threading.Event()
+
+    def summarize(turns, focus_topic=None):
+        generated.set()
+        return "checkpoint summary"
+
+    monkeypatch.setattr(compressor, "_generate_summary", summarize)
+    assert compressor.maybe_prepare_request_projection_checkpoint(
+        messages,
+        prompt_tokens=60_000,
+        trigger_tokens=50_000,
+        tail_messages=4,
+        tail_tokens=1,
+        summary_max_tokens=2_000,
+    )
+    assert generated.wait(2)
+    checkpoint = _wait_for_checkpoint(db, "projection-session")
+
+    projected, stats = compressor.build_bounded_request_projection(
+        messages,
+        tail_messages=4,
+        tail_tokens=1,
+        summary_max_tokens=2_000,
+        protect_from_index=10,
+    )
+
+    assert checkpoint["covered_messages"] == 8
+    assert stats["checkpoint_state"] == "ready"
+    assert stats["omitted_messages"] == 8
+    assert len(projected) == 4
+    assert projected[0]["content"].startswith("question 4")
+    assert "checkpoint summary" in projected[0]["content"]
+    assert projected[-1] == messages[-1]
+    assert messages == original
+    db.close()
+
+
+def test_bounded_projection_rejects_checkpoint_after_prefix_changes(
+    tmp_path,
+    monkeypatch,
+):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    db.create_session("projection-session", "relay")
+    compressor = _compressor()
+    compressor.bind_session_state(db, "projection-session")
+    messages = _conversation_turns(6)
+    monkeypatch.setattr(
+        compressor,
+        "_generate_summary",
+        lambda turns, focus_topic=None: "checkpoint summary",
+    )
+    assert compressor.maybe_prepare_request_projection_checkpoint(
+        messages,
+        prompt_tokens=60_000,
+        trigger_tokens=50_000,
+        tail_messages=4,
+        tail_tokens=1,
+        summary_max_tokens=2_000,
+    )
+    _wait_for_checkpoint(db, "projection-session")
+    messages[0]["content"] = "rewritten history"
+
+    projected, stats = compressor.build_bounded_request_projection(
+        messages,
+        tail_messages=4,
+        tail_tokens=1,
+        summary_max_tokens=2_000,
+        protect_from_index=10,
+    )
+
+    assert projected is messages
+    assert stats["checkpoint_state"] == "prefix_changed"
+    db.close()
+
+
+def test_bounded_projection_uses_durable_anchors_without_rescanning_prefix(
+    tmp_path,
+    monkeypatch,
+):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    db.create_session("projection-session", "relay")
+    compressor = _compressor()
+    compressor.bind_session_state(db, "projection-session")
+    messages = _conversation_turns(6)
+    for index, message in enumerate(messages, start=1):
+        message["id"] = index
+        message["session_id"] = "projection-session"
+    monkeypatch.setattr(
+        compressor,
+        "_generate_summary",
+        lambda turns, focus_topic=None: "checkpoint summary",
+    )
+    assert compressor.maybe_prepare_request_projection_checkpoint(
+        messages,
+        prompt_tokens=60_000,
+        trigger_tokens=50_000,
+        tail_messages=4,
+        tail_tokens=1,
+        summary_max_tokens=2_000,
+    )
+    checkpoint = _wait_for_checkpoint(db, "projection-session")
+    assert checkpoint["prefix_start_anchor"]
+    assert checkpoint["prefix_end_anchor"]
+
+    monkeypatch.setattr(
+        "agent.context_compressor._message_prefix_fingerprint",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("durable checkpoint should not rescan its prefix")
+        ),
+    )
+    projected, stats = compressor.build_bounded_request_projection(
+        messages,
+        tail_messages=4,
+        tail_tokens=1,
+        summary_max_tokens=2_000,
+        protect_from_index=10,
+    )
+
+    assert stats["checkpoint_state"] == "ready"
+    assert len(projected) == 4
+    db.close()
+
+
+def test_bounded_projection_never_omits_current_turn(tmp_path, monkeypatch):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    db.create_session("projection-session", "relay")
+    compressor = _compressor()
+    compressor.bind_session_state(db, "projection-session")
+    messages = _conversation_turns(6)
+    monkeypatch.setattr(
+        compressor,
+        "_generate_summary",
+        lambda turns, focus_topic=None: "checkpoint summary",
+    )
+    assert compressor.maybe_prepare_request_projection_checkpoint(
+        messages,
+        prompt_tokens=60_000,
+        trigger_tokens=50_000,
+        tail_messages=4,
+        tail_tokens=1,
+        summary_max_tokens=2_000,
+    )
+    _wait_for_checkpoint(db, "projection-session")
+
+    projected, stats = compressor.build_bounded_request_projection(
+        messages,
+        tail_messages=4,
+        tail_tokens=1,
+        summary_max_tokens=2_000,
+        protect_from_index=6,
+    )
+
+    assert projected is messages
+    assert stats["checkpoint_state"] == "current_turn_not_protected"
+    db.close()
+
+
+def test_bounded_projection_keeps_complete_tool_call_pairs(tmp_path, monkeypatch):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    db.create_session("projection-session", "relay")
+    compressor = _compressor()
+    compressor.bind_session_state(db, "projection-session")
+    messages = [
+        {"role": "user", "content": "old 0"},
+        {"role": "assistant", "content": "done 0"},
+        {"role": "user", "content": "old 1"},
+        {"role": "assistant", "content": "done 1"},
+        {"role": "user", "content": "task 2"},
+        _tool_call("c2", "read_file"),
+        _tool_result("c2", "result 2"),
+        {"role": "assistant", "content": "done 2"},
+        {"role": "user", "content": "task 3"},
+        _tool_call("c3", "read_file"),
+        _tool_result("c3", "result 3"),
+        {"role": "assistant", "content": "done 3"},
+        {"role": "user", "content": "latest"},
+        {"role": "assistant", "content": "latest answer"},
+    ]
+    monkeypatch.setattr(
+        compressor,
+        "_generate_summary",
+        lambda turns, focus_topic=None: "checkpoint summary",
+    )
+    assert compressor.maybe_prepare_request_projection_checkpoint(
+        messages,
+        prompt_tokens=60_000,
+        trigger_tokens=50_000,
+        tail_messages=6,
+        tail_tokens=1,
+        summary_max_tokens=2_000,
+    )
+    _wait_for_checkpoint(db, "projection-session")
+
+    projected, stats = compressor.build_bounded_request_projection(
+        messages,
+        tail_messages=6,
+        tail_tokens=1,
+        summary_max_tokens=2_000,
+        protect_from_index=12,
+    )
+
+    assert stats["checkpoint_state"] == "ready"
+    call_ids = {
+        tc["id"]
+        for message in projected
+        for tc in message.get("tool_calls") or []
+    }
+    result_ids = {
+        message["tool_call_id"]
+        for message in projected
+        if message.get("role") == "tool"
+    }
+    assert call_ids == result_ids == {"c3"}
+    db.close()
+
+
+def test_bounded_projection_preserves_relay_identity_at_message_boundary(
+    tmp_path,
+    monkeypatch,
+):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    db.create_session("projection-session", "relay")
+    compressor = _compressor()
+    compressor.bind_session_state(db, "projection-session")
+    relay_user = (
+        '[Relay identity envelope]\n'
+        '{"trust":"verified_relay_current_actor","actor_id":"u1",'
+        '"display_name":"Alice","role":"member","actor_kind":"human"}\n'
+        '[Message text]\nhello'
+    )
+    messages = _conversation_turns(4) + [
+        {"role": "user", "content": relay_user},
+        {"role": "assistant", "content": "hello Alice"},
+        {"role": "user", "content": "latest"},
+        {"role": "assistant", "content": "latest answer"},
+    ]
+    monkeypatch.setattr(
+        compressor,
+        "_generate_summary",
+        lambda turns, focus_topic=None: "checkpoint summary",
+    )
+    assert compressor.maybe_prepare_request_projection_checkpoint(
+        messages,
+        prompt_tokens=60_000,
+        trigger_tokens=50_000,
+        tail_messages=4,
+        tail_tokens=1,
+        summary_max_tokens=2_000,
+    )
+    _wait_for_checkpoint(db, "projection-session")
+
+    projected, stats = compressor.build_bounded_request_projection(
+        messages,
+        tail_messages=4,
+        tail_tokens=1,
+        summary_max_tokens=2_000,
+        protect_from_index=len(messages) - 2,
+    )
+
+    assert stats["checkpoint_state"] == "ready"
+    assert projected[0]["content"].startswith(relay_user)
+    observation = current_relay_observation(projected[0]["content"])
+    assert observation is not None
+    assert observation.envelope["actor_id"] == "u1"
+    db.close()
+
+
+def test_checkpoint_refresh_keeps_previous_ready_view_until_replacement(
+    tmp_path,
+    monkeypatch,
+):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    db.create_session("projection-session", "relay")
+    compressor = _compressor()
+    compressor.bind_session_state(db, "projection-session")
+    messages = _conversation_turns(6)
+    monkeypatch.setattr(
+        compressor,
+        "_generate_summary",
+        lambda turns, focus_topic=None: "initial checkpoint",
+    )
+    assert compressor.maybe_prepare_request_projection_checkpoint(
+        messages,
+        prompt_tokens=60_000,
+        trigger_tokens=50_000,
+        tail_messages=4,
+        tail_tokens=1,
+        summary_max_tokens=2_000,
+    )
+    _wait_for_checkpoint(db, "projection-session")
+
+    messages.extend(_conversation_turns(2))
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_refresh(turns, focus_topic=None):
+        started.set()
+        release.wait(2)
+        return "refreshed checkpoint"
+
+    monkeypatch.setattr(compressor, "_generate_summary", slow_refresh)
+    assert compressor.maybe_prepare_request_projection_checkpoint(
+        messages,
+        prompt_tokens=70_000,
+        trigger_tokens=50_000,
+        tail_messages=4,
+        tail_tokens=1,
+        summary_max_tokens=2_000,
+        refresh_ratio=1.1,
+    )
+    assert started.wait(2)
+
+    projected, stats = compressor.build_bounded_request_projection(
+        messages,
+        tail_messages=4,
+        tail_tokens=1,
+        summary_max_tokens=2_000,
+        protect_from_index=len(messages) - 2,
+    )
+
+    assert stats["checkpoint_state"] == "ready"
+    assert stats["omitted_messages"] == 8
+    assert "initial checkpoint" in projected[0]["content"]
+    release.set()
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        checkpoint = db.get_request_projection_checkpoint("projection-session")
+        if checkpoint and checkpoint["summary"] == "refreshed checkpoint":
+            break
+        time.sleep(0.01)
+    else:
+        raise AssertionError("refreshed checkpoint was not persisted")
+    db.close()
 
 
 def test_request_gate_returns_original_identity_below_trigger():
@@ -276,6 +651,52 @@ def test_request_gate_discards_projection_that_does_not_save_tokens():
     assert result is messages
 
 
+def test_request_gate_shadow_mode_logs_bounded_candidate_but_sends_tool_view(
+    caplog,
+):
+    class ShadowProjector:
+        def build_request_projection(self, messages, *args, **kwargs):
+            projected = [dict(message) for message in messages]
+            projected[1]["content"] = "[read_file] summarized"
+            return projected, 1
+
+        def build_bounded_request_projection(
+            self,
+            messages,
+            *,
+            projected_messages,
+            **kwargs,
+        ):
+            return projected_messages[-2:], {
+                "checkpoint_state": "ready",
+                "checkpoint_source": "memory",
+                "omitted_messages": len(messages) - 2,
+                "tail_messages": 2,
+            }
+
+    messages = [
+        _tool_call("c1", "read_file"),
+        _tool_result("c1", "x" * 8_000),
+        {"role": "user", "content": "latest"},
+        {"role": "assistant", "content": "reply"},
+    ]
+    agent = _projection_agent(ShadowProjector())
+    agent._request_projection_bounded_history_enabled = True
+    agent._request_projection_shadow_mode = True
+
+    with caplog.at_level(logging.INFO, logger="agent.conversation_loop"):
+        result = _maybe_build_request_projection(
+            agent,
+            messages,
+            effective_system="sys",
+            current_turn_user_idx=2,
+        )
+
+    assert len(result) == len(messages)
+    assert result[1]["content"] == "[read_file] summarized"
+    assert "Request projection shadow" in caplog.text
+
+
 def test_init_agent_applies_request_projection_config():
     from agent.agent_init import init_agent
     from run_agent import AIAgent
@@ -292,6 +713,12 @@ def test_init_agent_applies_request_projection_config():
                 "protect_tail_messages": "31",
                 "protect_tail_tokens": "12000",
                 "safe_tools_only": False,
+                "bounded_history_enabled": True,
+                "shadow_mode": True,
+                "history_tail_messages": "44",
+                "history_tail_tokens": "7000",
+                "checkpoint_max_tokens": "2200",
+                "checkpoint_refresh_ratio": "1.8",
             }
         }
     }
@@ -330,3 +757,9 @@ def test_init_agent_applies_request_projection_config():
     assert agent._request_projection_protect_tail_messages == 31
     assert agent._request_projection_protect_tail_tokens == 12_000
     assert agent._request_projection_safe_tools_only is False
+    assert agent._request_projection_bounded_history_enabled is True
+    assert agent._request_projection_shadow_mode is True
+    assert agent._request_projection_history_tail_messages == 44
+    assert agent._request_projection_history_tail_tokens == 7_000
+    assert agent._request_projection_checkpoint_max_tokens == 2_200
+    assert agent._request_projection_checkpoint_refresh_ratio == 1.8

@@ -1626,6 +1626,43 @@ def init_agent(
     agent._request_projection_safe_tools_only = str(
         _request_projection_cfg.get("safe_tools_only", True)
     ).lower() in {"true", "1", "yes"}
+    agent._request_projection_bounded_history_enabled = str(
+        _request_projection_cfg.get("bounded_history_enabled", False)
+    ).lower() in {"true", "1", "yes"}
+    agent._request_projection_shadow_mode = str(
+        _request_projection_cfg.get("shadow_mode", False)
+    ).lower() in {"true", "1", "yes"}
+    try:
+        agent._request_projection_history_tail_messages = max(
+            2, int(_request_projection_cfg.get("history_tail_messages", 40))
+        )
+    except (TypeError, ValueError):
+        agent._request_projection_history_tail_messages = 40
+    try:
+        agent._request_projection_history_tail_tokens = max(
+            1, int(_request_projection_cfg.get("history_tail_tokens", 4_000))
+        )
+    except (TypeError, ValueError):
+        agent._request_projection_history_tail_tokens = 4_000
+    try:
+        agent._request_projection_checkpoint_max_tokens = max(
+            2_000,
+            int(_request_projection_cfg.get("checkpoint_max_tokens", 2_000)),
+        )
+    except (TypeError, ValueError):
+        agent._request_projection_checkpoint_max_tokens = 2_000
+    try:
+        agent._request_projection_checkpoint_refresh_ratio = max(
+            1.1,
+            min(
+                float(
+                    _request_projection_cfg.get("checkpoint_refresh_ratio", 1.5)
+                ),
+                4.0,
+            ),
+        )
+    except (TypeError, ValueError):
+        agent._request_projection_checkpoint_refresh_ratio = 1.5
     compression_threshold = float(_compression_cfg.get("threshold", 0.50))
     # Per-model/route compaction-threshold override. Codex gpt-5.4 / gpt-5.5
     # raise to 85% (the Codex backend caps both families at 272K, so the

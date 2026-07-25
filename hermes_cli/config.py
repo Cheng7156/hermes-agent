@@ -1462,6 +1462,12 @@ DEFAULT_CONFIG = {
             "protect_tail_messages": 20,
             "protect_tail_tokens": 16_000,
             "safe_tools_only": True,  # only known no-side-effect tools are summarized
+            "bounded_history_enabled": False,  # replace a stable old prefix with a background checkpoint
+            "shadow_mode": False,     # compute/log the bounded view without sending it
+            "history_tail_messages": 40,
+            "history_tail_tokens": 4_000,
+            "checkpoint_max_tokens": 2_000,
+            "checkpoint_refresh_ratio": 1.5,
         },
         "hygiene_hard_message_limit": 5000,  # gateway session-hygiene force-compress threshold by message count
         "protect_first_n": 3,         # non-system head messages always preserved

@@ -108,7 +108,7 @@ def _maybe_build_request_projection(
     effective_system: str,
     current_turn_user_idx: int | None = None,
 ) -> List[Dict[str, Any]]:
-    """Return an API-only old-tool projection, or ``messages`` unchanged.
+    """Return an API-only bounded request view, or ``messages`` unchanged.
 
     The durable/live transcript remains authoritative.  This helper runs at
     the single request-build chokepoint shared by freshly loaded and cached
@@ -127,6 +127,9 @@ def _maybe_build_request_projection(
             system_prompt=effective_system,
             tools=getattr(agent, "tools", None) or None,
         )
+        agent._last_request_projection_source_tokens = before_tokens
+        agent._last_request_projection_projected_tokens = before_tokens
+        agent._last_request_projection_checkpoint_state = "below_trigger"
         if before_tokens < trigger_tokens:
             return messages
 
@@ -141,7 +144,7 @@ def _maybe_build_request_projection(
             return messages
 
         started_at = time.perf_counter()
-        projected, pruned_count = projector(
+        tool_projected, pruned_count = projector(
             messages,
             protect_tail_count=getattr(
                 agent, "_request_projection_protect_tail_messages", 20
@@ -154,12 +157,53 @@ def _maybe_build_request_projection(
             ),
             protect_from_index=current_turn_user_idx,
         )
+        projected = tool_projected
+        bounded_stats: Dict[str, Any] = {
+            "checkpoint_state": "disabled",
+            "omitted_messages": 0,
+            "tail_messages": len(messages),
+        }
+        bounded_enabled = bool(
+            getattr(agent, "_request_projection_bounded_history_enabled", False)
+        )
+        if bounded_enabled:
+            bounded_builder = getattr(
+                compressor,
+                "build_bounded_request_projection",
+                None,
+            )
+            if callable(bounded_builder):
+                projected, bounded_stats = bounded_builder(
+                    messages,
+                    projected_messages=tool_projected,
+                    tail_messages=getattr(
+                        agent, "_request_projection_history_tail_messages", 40
+                    ),
+                    tail_tokens=getattr(
+                        agent, "_request_projection_history_tail_tokens", 4_000
+                    ),
+                    summary_max_tokens=getattr(
+                        agent, "_request_projection_checkpoint_max_tokens", 2_000
+                    ),
+                    protect_from_index=current_turn_user_idx,
+                )
+            else:
+                bounded_stats["checkpoint_state"] = "unavailable"
         duration_ms = (time.perf_counter() - started_at) * 1000
-        if pruned_count <= 0:
+        omitted_messages = max(
+            0, int(bounded_stats.get("omitted_messages") or 0)
+        )
+        checkpoint_state = str(
+            bounded_stats.get("checkpoint_state") or "unknown"
+        )
+        agent._last_request_projection_checkpoint_state = checkpoint_state
+        if pruned_count <= 0 and omitted_messages <= 0:
             logger.debug(
-                "Request projection no-op session=%s before_tokens=%d duration_ms=%.2f",
+                "Request projection no-op session=%s before_tokens=%d "
+                "checkpoint_state=%s duration_ms=%.2f",
                 getattr(agent, "session_id", None) or "-",
                 before_tokens,
+                checkpoint_state,
                 duration_ms,
             )
             return messages
@@ -180,18 +224,56 @@ def _maybe_build_request_projection(
                 duration_ms,
             )
             return messages
+        shadow_mode = bool(
+            bounded_enabled
+            and omitted_messages > 0
+            and getattr(agent, "_request_projection_shadow_mode", False)
+        )
+        if shadow_mode:
+            logger.info(
+                "Request projection shadow session=%s before_tokens=%d "
+                "candidate_tokens=%d candidate_saved_tokens=%d "
+                "omitted_messages=%d tail_messages=%d checkpoint_state=%s "
+                "duration_ms=%.2f",
+                getattr(agent, "session_id", None) or "-",
+                before_tokens,
+                after_tokens,
+                saved_tokens,
+                omitted_messages,
+                int(bounded_stats.get("tail_messages") or len(messages)),
+                checkpoint_state,
+                duration_ms,
+            )
+            if pruned_count <= 0:
+                return messages
+            projected = tool_projected
+            after_tokens = estimate_request_tokens_rough(
+                projected,
+                system_prompt=effective_system,
+                tools=getattr(agent, "tools", None) or None,
+            )
+            saved_tokens = before_tokens - after_tokens
+            omitted_messages = 0
+            if saved_tokens <= 0:
+                return messages
         logger.info(
             "Request projection applied session=%s before_tokens=%d "
             "after_tokens=%d saved_tokens=%d pruned_tool_results=%d "
-            "duration_ms=%.2f safe_tools_only=%s",
+            "omitted_messages=%d tail_messages=%d checkpoint_state=%s "
+            "checkpoint_source=%s duration_ms=%.2f safe_tools_only=%s",
             getattr(agent, "session_id", None) or "-",
             before_tokens,
             after_tokens,
             saved_tokens,
             pruned_count,
+            omitted_messages,
+            int(bounded_stats.get("tail_messages") or len(projected)),
+            checkpoint_state,
+            bounded_stats.get("checkpoint_source") or "-",
             duration_ms,
             bool(getattr(agent, "_request_projection_safe_tools_only", True)),
         )
+        agent._last_request_projection_projected_tokens = after_tokens
         return projected
     except Exception:
         logger.warning(
