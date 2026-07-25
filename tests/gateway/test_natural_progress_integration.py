@@ -1,3 +1,4 @@
+import asyncio
 import importlib
 import sys
 import time
@@ -88,6 +89,25 @@ class SlowToolAgent:
         }
 
 
+class CommentaryThenSlowAgent(SlowToolAgent):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.interim_assistant_callback = kwargs.get("interim_assistant_callback")
+
+    def run_conversation(self, message, conversation_history=None, task_id=None, **kwargs):
+        if self.interim_assistant_callback:
+            self.interim_assistant_callback(
+                "我先去检查旧插件和贴纸情况。",
+                already_streamed=False,
+            )
+        time.sleep(0.12)
+        return {
+            "final_response": "video ready",
+            "messages": [],
+            "api_calls": 1,
+        }
+
+
 def _make_runner(adapter):
     gateway_run = importlib.import_module("gateway.run")
     runner = object.__new__(gateway_run.GatewayRunner)
@@ -148,7 +168,7 @@ async def test_gateway_natural_mode_sends_model_written_initial_progress(
 
     async def generate(snapshot, *, main_runtime=None):
         snapshots.append((snapshot, main_runtime))
-        return "我已经找到视频来源，正在下载处理。"
+        return "我先看一下这个链接。"
 
     monkeypatch.setattr(
         "gateway.progress_reporting.generate_progress_message",
@@ -177,27 +197,128 @@ async def test_gateway_natural_mode_sends_model_written_initial_progress(
     session_key = "agent:main:discord:dm:dm-progress"
     runner._running_agents[session_key] = gateway_run._AGENT_PENDING_SENTINEL
 
+    old_channel_context = "插件状态和贴纸消息都属于旧群聊。" * 600
+    current_request = (
+        "@ccff https://example.invalid/video 把这个视频链接里的视频发给我"
+    )
+    wrapped_message = (
+        "[Recent channel messages]\n"
+        f"{old_channel_context}\n"
+        "[New message]\n"
+        "[Relay identity envelope]\n{}\n"
+        "[Message text]\n"
+        f"{current_request}"
+    )
+    persisted_message = (
+        "[Relay identity envelope]\n{}\n"
+        "[Message text]\n"
+        f"{current_request}"
+    )
+    assert len(wrapped_message) > 8000
+
     result = await runner._run_agent(
-        message="把这个视频链接里的视频发给我",
+        message=wrapped_message,
         context_prompt="",
-        history=[],
+        history=[
+            {
+                "role": "assistant",
+                "content": "上一条回复只谈插件权限和贴纸，不是当前任务。",
+            }
+        ],
         source=source,
         session_id="sess-natural-progress",
         session_key=session_key,
+        persist_user_message=persisted_message,
     )
 
     assert result["final_response"] == "video ready"
     assert [item["content"] for item in adapter.sent] == [
-        "我已经找到视频来源，正在下载处理。"
+        "我先看一下这个链接。"
     ]
     snapshot, runtime = snapshots[0]
     assert snapshot.reason == "initial"
-    assert snapshot.current_tool == {
-        "tool": "video_download",
-        "preview": "download selected video",
-    }
+    assert snapshot.current_user_request == current_request
+    payload_text = str(snapshot.prompt_payload())
+    assert "插件" not in payload_text
+    assert "贴纸" not in payload_text
+    assert "上一条回复" not in payload_text
     assert runtime["provider"] == "zai"
     assert adapter.sent[0]["metadata"]["non_conversational"] is True
+
+
+@pytest.mark.asyncio
+async def test_natural_mode_does_not_fallback_to_main_commentary_on_narrator_failure(
+    monkeypatch,
+    tmp_path,
+):
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "agent": {
+                    "gateway_initial_notify_delay": 0.02,
+                    "gateway_progress_min_interval": 0.02,
+                    "gateway_notify_interval": 0,
+                },
+                "display": {
+                    "tool_progress": "off",
+                    "interim_assistant_messages": True,
+                    "long_running_notifications": "natural",
+                },
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+
+    fake_dotenv = types.ModuleType("dotenv")
+    fake_dotenv.load_dotenv = lambda *args, **kwargs: None
+    monkeypatch.setitem(sys.modules, "dotenv", fake_dotenv)
+
+    fake_run_agent = types.ModuleType("run_agent")
+    fake_run_agent.AIAgent = CommentaryThenSlowAgent
+    monkeypatch.setitem(sys.modules, "run_agent", fake_run_agent)
+
+    narration_attempted = []
+
+    async def fail_narration(snapshot, *, main_runtime=None):
+        narration_attempted.append(snapshot.reason)
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(
+        "gateway.progress_reporting.generate_progress_message",
+        fail_narration,
+    )
+
+    adapter = CaptureAdapter()
+    runner = _make_runner(adapter)
+    gateway_run = importlib.import_module("gateway.run")
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(
+        gateway_run,
+        "_resolve_runtime_agent_kwargs",
+        lambda: {"provider": "zai", "model": "glm-5-turbo", "api_key": "***"},
+    )
+
+    source = SessionSource(
+        platform=Platform.DISCORD,
+        chat_id="dm-progress-timeout",
+        chat_type="dm",
+    )
+    session_key = "agent:main:discord:dm:dm-progress-timeout"
+    runner._running_agents[session_key] = gateway_run._AGENT_PENDING_SENTINEL
+
+    result = await runner._run_agent(
+        message="https://example.invalid/video 把这个视频发给我",
+        context_prompt="",
+        history=[],
+        source=source,
+        session_id="sess-natural-progress-timeout",
+        session_key=session_key,
+    )
+
+    assert result["final_response"] == "video ready"
+    assert narration_attempted == ["initial"]
+    assert adapter.sent == []
 
 
 @pytest.mark.asyncio

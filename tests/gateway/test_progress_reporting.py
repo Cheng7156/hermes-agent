@@ -1,4 +1,5 @@
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -34,8 +35,7 @@ def _reporter(
         return True
 
     return progress.NaturalProgressReporter(
-        user_request="把这个视频发给我",
-        assistant_style_sample="行，我去看看。",
+        current_user_request="把这个视频发给我",
         initial_delay=initial_delay,
         min_interval=min_interval,
         heartbeat_interval=heartbeat_interval,
@@ -89,27 +89,25 @@ async def test_long_run_gets_exactly_one_initial_natural_update():
     assert [snapshot.reason for snapshot in generated] == ["initial"]
 
 
-@pytest.mark.asyncio
-async def test_natural_commentary_suppresses_redundant_initial_update():
-    active = [True]
-    generated = []
-    delivered = []
-    reporter = _reporter(
-        active=active,
-        generated=generated,
-        delivered=delivered,
-        initial_delay=0.03,
+def test_current_request_isolated_from_large_channel_context():
+    historical = ("插件状态和贴纸讨论只是旧群聊。" * 600) + "\n"
+    wrapped = (
+        "[Recent channel messages]\n"
+        f"{historical}"
+        "[New message]\n"
+        "[Relay identity envelope]\n{}\n"
+        "[Message text]\n"
+        "@ccff https://example.invalid/video 把这个视频发给我"
     )
 
-    task = asyncio.create_task(reporter.run())
-    reporter.note_natural_update("我先确认一下视频来源。")
-    await asyncio.sleep(0.06)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-
-    assert generated == []
-    assert delivered == []
+    assert len(wrapped) > 8000
+    assert progress.resolve_current_user_request(wrapped) == (
+        "@ccff https://example.invalid/video 把这个视频发给我"
+    )
+    assert progress.resolve_current_user_request(
+        wrapped,
+        "[Message text]\n只处理这条持久化请求",
+    ) == "只处理这条持久化请求"
 
 
 @pytest.mark.asyncio
@@ -222,7 +220,7 @@ async def test_phase_generated_during_new_transition_is_rebuilt_from_latest_stat
         return True
 
     reporter = progress.NaturalProgressReporter(
-        user_request="处理视频",
+        current_user_request="处理视频",
         initial_delay=0.005,
         min_interval=0.0,
         heartbeat_interval=None,
@@ -292,7 +290,7 @@ async def test_generation_result_is_dropped_after_run_invalidation():
         return True
 
     reporter = progress.NaturalProgressReporter(
-        user_request="下载视频",
+        current_user_request="下载视频",
         initial_delay=0.005,
         min_interval=0.01,
         heartbeat_interval=None,
@@ -323,7 +321,7 @@ async def test_delivery_failure_is_isolated_from_gateway_task():
         raise RuntimeError("relay unavailable")
 
     reporter = progress.NaturalProgressReporter(
-        user_request="处理任务",
+        current_user_request="处理任务",
         initial_delay=0.005,
         min_interval=0.01,
         heartbeat_interval=None,
@@ -356,7 +354,7 @@ async def test_narration_failure_does_not_fall_back_to_a_static_phrase():
         return True
 
     reporter = progress.NaturalProgressReporter(
-        user_request="处理任务",
+        current_user_request="处理任务",
         initial_delay=0.005,
         min_interval=0.05,
         heartbeat_interval=None,
@@ -398,8 +396,7 @@ async def test_generator_uses_live_state_and_returns_model_wording(monkeypatch):
     snapshot = progress.ProgressSnapshot(
         reason="phase",
         elapsed_seconds=12,
-        user_request="把视频发给我",
-        assistant_style_sample="好，我去弄。",
+        current_user_request="把视频发给我",
         current_tool={"tool": "video_download", "preview": "selected video"},
         recent_events=(
             progress.ProgressEvent(
@@ -419,5 +416,19 @@ async def test_generator_uses_live_state_and_returns_model_wording(monkeypatch):
     assert captured["task"] == "progress_narration"
     assert captured["reasoning_config"] == {"enabled": False, "effort": "none"}
     assert "inactivity_warning" in captured["messages"][0]["content"]
-    assert "video_download" in captured["messages"][1]["content"]
+    payload = json.loads(captured["messages"][1]["content"])
+    assert payload["current_user_request"] == "把视频发给我"
+    assert payload["response_language"] == "Chinese"
+    assert "assistant_tone_sample" not in payload
+    assert payload["current_execution"]["tool"] == "video_download"
     assert captured["main_runtime"]["model"] == "glm-5-turbo"
+
+    from agent.auxiliary_client import _build_call_kwargs
+
+    wire_kwargs = _build_call_kwargs(
+        "zai",
+        "glm-5-turbo",
+        captured["messages"],
+        reasoning_config=captured["reasoning_config"],
+    )
+    assert wire_kwargs["extra_body"]["thinking"] == {"type": "disabled"}

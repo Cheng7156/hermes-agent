@@ -20119,7 +20119,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 else bool(_plat_streaming)
             )
             _want_stream_deltas = _streaming_enabled
-            _want_interim_messages = interim_assistant_messages_enabled
+            # Natural mode owns all mid-turn wording through the grounded
+            # progress reporter. Main-model commentary must not bypass that
+            # state machine or become a fallback when narration fails.
+            _want_interim_messages = (
+                interim_assistant_messages_enabled
+                and not _natural_progress_enabled
+            )
             _want_interim_consumer = _want_interim_messages
             if _want_stream_deltas or _want_interim_consumer:
                 try:
@@ -20199,8 +20205,6 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 if not _run_still_current():
                     return
                 display_text = text
-                if str(display_text or "").strip() and progress_reporter_holder[0] is not None:
-                    progress_reporter_holder[0].note_natural_update(display_text)
                 if _stream_consumer is not None:
                     if already_streamed:
                         _stream_consumer.on_segment_break()
@@ -20225,6 +20229,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 from gateway.progress_reporting import (
                     NaturalProgressReporter,
                     generate_progress_message,
+                    resolve_current_user_request,
                 )
 
                 def _progress_config_float(
@@ -20273,20 +20278,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     _natural_heartbeat_raw if _natural_heartbeat_raw > 0 else None
                 )
 
-                _assistant_style_sample = ""
-                for _history_item in reversed(history or []):
-                    if not isinstance(_history_item, dict):
-                        continue
-                    if str(_history_item.get("role") or "").lower() != "assistant":
-                        continue
-                    _candidate_style = flatten_message_text(
-                        _history_item.get("content")
-                    ).strip()
-                    if _candidate_style and not _candidate_style.startswith(
-                        "[[GOLEM_"
-                    ):
-                        _assistant_style_sample = _candidate_style
-                        break
+                _current_progress_request = resolve_current_user_request(
+                    flatten_message_text(message),
+                    flatten_message_text(persist_user_message),
+                )
 
                 def _progress_run_active() -> bool:
                     if not _run_still_current():
@@ -20387,8 +20382,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     return True
 
                 progress_reporter_holder[0] = NaturalProgressReporter(
-                    user_request=message,
-                    assistant_style_sample=_assistant_style_sample,
+                    current_user_request=_current_progress_request,
                     initial_delay=_initial_progress_delay,
                     min_interval=_progress_min_interval,
                     heartbeat_interval=_natural_heartbeat_interval,

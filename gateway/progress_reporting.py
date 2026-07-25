@@ -20,10 +20,10 @@ from typing import Any, Awaitable, Callable, Deque, Optional
 logger = logging.getLogger(__name__)
 
 _MAX_REQUEST_CHARS = 1200
-_MAX_STYLE_CHARS = 500
 _MAX_PREVIEW_CHARS = 500
 _MAX_OUTPUT_CHARS = 240
 _PHASE_DEBOUNCE_SECONDS = 0.75
+_CURRENT_REQUEST_MARKERS = ("[New message]", "[Message text]")
 
 
 def _clean_context_text(value: Any, limit: int) -> str:
@@ -55,6 +55,35 @@ def _clean_generated_text(value: Any) -> str:
     return "" if text in {"(empty)", "NO_UPDATE"} else text
 
 
+def _response_language_hint(text: str) -> str:
+    if re.search(r"[\u3400-\u9fff]", text):
+        return "Chinese"
+    if re.search(r"[\u3040-\u30ff]", text):
+        return "Japanese"
+    if re.search(r"[\uac00-\ud7af]", text):
+        return "Korean"
+    return "same language as current_user_request"
+
+
+def resolve_current_user_request(
+    message_text: Any,
+    persisted_text: Any = None,
+) -> str:
+    """Prefer persisted turn text, then strip any channel-history envelope."""
+    persisted = str(persisted_text or "").strip()
+    text = persisted or str(message_text or "").strip()
+    latest_index = -1
+    latest_marker = ""
+    for marker in _CURRENT_REQUEST_MARKERS:
+        index = text.rfind(marker)
+        if index > latest_index:
+            latest_index = index
+            latest_marker = marker
+    if latest_index >= 0:
+        text = text[latest_index + len(latest_marker) :].strip()
+    return text
+
+
 @dataclass(frozen=True)
 class ProgressEvent:
     kind: str
@@ -80,8 +109,7 @@ class ProgressEvent:
 class ProgressSnapshot:
     reason: str
     elapsed_seconds: int
-    user_request: str
-    assistant_style_sample: str
+    current_user_request: str
     current_tool: Optional[dict[str, str]]
     recent_events: tuple[ProgressEvent, ...]
 
@@ -89,11 +117,12 @@ class ProgressSnapshot:
         payload: dict[str, Any] = {
             "reason": self.reason,
             "elapsed_seconds": self.elapsed_seconds,
-            "user_request": self.user_request,
+            "current_user_request": self.current_user_request,
+            "response_language": _response_language_hint(
+                self.current_user_request
+            ),
             "recent_execution_events": [event.as_dict() for event in self.recent_events],
         }
-        if self.assistant_style_sample:
-            payload["assistant_tone_sample"] = self.assistant_style_sample
         if self.current_tool:
             payload["current_execution"] = self.current_tool
         return payload
@@ -101,7 +130,9 @@ class ProgressSnapshot:
 
 _NARRATOR_INSTRUCTIONS = """You write one brief, natural progress update as the assistant who is currently handling the user's request.
 
-Use only the supplied execution state. Match the user's language and the assistant tone sample when present. Say what has actually started, changed, completed, or failed and what is happening next. For an initial update, naturally acknowledge the request and say what you have begun doing. For a heartbeat, describe the known current phase without inventing progress.
+The current_user_request field is the only conversational context for this turn. It has already been isolated from channel history. Never mention or infer prior messages, older tasks, previous attempts, or unrelated channel topics. Use execution fields only as factual state for this same request.
+
+The response_language field is mandatory. Write the entire update in that language and never default to English when it says Chinese, Japanese, or Korean. Say what has actually started, changed, completed, or failed and what is happening next. For an initial update, naturally acknowledge only the current_user_request and say what you have begun doing. For a heartbeat, describe the known current phase without inventing progress.
 
 Warning and error events are high-priority facts, not tone suggestions. If the latest event is an inactivity_warning, explicitly say that execution has had no activity and will be stopped automatically after the supplied remaining time unless activity resumes. Preserve its timing and consequence while wording it naturally.
 
@@ -146,8 +177,7 @@ class NaturalProgressReporter:
     def __init__(
         self,
         *,
-        user_request: str,
-        assistant_style_sample: str = "",
+        current_user_request: str,
         initial_delay: Optional[float],
         min_interval: float,
         heartbeat_interval: Optional[float],
@@ -158,9 +188,8 @@ class NaturalProgressReporter:
         loop: Optional[asyncio.AbstractEventLoop] = None,
     ) -> None:
         self._loop = loop or asyncio.get_running_loop()
-        self._user_request = _clean_context_text(user_request, _MAX_REQUEST_CHARS)
-        self._assistant_style_sample = _clean_context_text(
-            assistant_style_sample, _MAX_STYLE_CHARS
+        self._current_user_request = _clean_context_text(
+            current_user_request, _MAX_REQUEST_CHARS
         )
         self._initial_delay = initial_delay
         self._min_interval = max(0.0, float(min_interval))
@@ -175,7 +204,6 @@ class NaturalProgressReporter:
         self._last_attempt_at: Optional[float] = None
         self._failure_count = 0
         self._visible_messages = 0
-        self._visible_revision = 0
         self._event_revision = 0
         self._reported_event_revision = 0
         self._pending_since: Optional[float] = None
@@ -205,15 +233,6 @@ class NaturalProgressReporter:
                 duration,
                 is_error,
             )
-        except RuntimeError:
-            pass
-
-    def note_natural_update(self, text: str) -> None:
-        """Record model commentary so a redundant generated update is skipped."""
-        if self._closed or not str(text or "").strip():
-            return
-        try:
-            self._loop.call_soon_threadsafe(self._record_visible_update)
         except RuntimeError:
             pass
 
@@ -290,17 +309,6 @@ class NaturalProgressReporter:
         self._pending_since = self._loop.time()
         self._wakeup.set()
 
-    def _record_visible_update(self) -> None:
-        if self._closed:
-            return
-        self._visible_messages += 1
-        self._visible_revision += 1
-        self._last_visible_at = self._loop.time()
-        self._failure_count = 0
-        self._reported_event_revision = self._event_revision
-        self._pending_since = None
-        self._wakeup.set()
-
     def _active(self) -> bool:
         try:
             return bool(self._is_active())
@@ -369,8 +377,7 @@ class NaturalProgressReporter:
         return ProgressSnapshot(
             reason=reason,
             elapsed_seconds=max(0, int(self._loop.time() - self._started_at)),
-            user_request=self._user_request,
-            assistant_style_sample=self._assistant_style_sample,
+            current_user_request=self._current_user_request,
             current_tool=dict(self._current_tool) if self._current_tool else None,
             recent_events=tuple(self._recent_events),
         )
@@ -398,7 +405,6 @@ class NaturalProgressReporter:
                 if not self._active():
                     return
 
-                captured_visible_revision = self._visible_revision
                 captured_event_revision = self._event_revision
                 snapshot = self._snapshot(reason)
                 self._last_attempt_at = self._loop.time()
@@ -420,8 +426,6 @@ class NaturalProgressReporter:
                     continue
                 if not self._active():
                     return
-                if self._visible_revision != captured_visible_revision:
-                    continue
                 if (
                     reason in {"phase", "warning"}
                     and self._event_revision != captured_event_revision
@@ -440,7 +444,6 @@ class NaturalProgressReporter:
                     continue
 
                 self._visible_messages += 1
-                self._visible_revision += 1
                 self._last_visible_at = self._loop.time()
                 self._failure_count = 0
                 self._reported_event_revision = captured_event_revision
