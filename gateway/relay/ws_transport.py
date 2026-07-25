@@ -33,6 +33,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import uuid
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
@@ -46,6 +47,16 @@ logger = logging.getLogger(__name__)
 
 _GOLEM_OBSERVE_TOKEN = "[[GOLEM_HERMES_OBSERVE_V1]]"
 _GOLEM_EFFECT_ONLY_TOKEN = "[[GOLEM_HERMES_EFFECT_ONLY_V1]]"
+_GOLEM_OBSERVE_TOKEN_RE = re.compile(
+    r"(?i)[`*_~\"'“”‘’]*\[\[\s*GOLEM[\s_-]+HERMES[\s_-]+OBSERVE[\s_-]+V1\s*\]\][`*_~\"'“”‘’]*"
+)
+_GOLEM_EFFECT_ONLY_TOKEN_RE = re.compile(
+    r"(?i)[`*_~\"'“”‘’]*\[\[\s*GOLEM[\s_-]+HERMES[\s_-]+EFFECT[\s_-]+ONLY[\s_-]+V1\s*\]\][`*_~\"'“”‘’]*"
+)
+_GOLEM_INTERNAL_TOKEN_RE = re.compile(
+    r"(?i)[`*_~\"'“”‘’]*\[\[\s*GOLEM[\s_-]+HERMES(?:[\s_-]+[A-Z0-9]+)+\s*\]\][`*_~\"'“”‘’]*"
+)
+_GOLEM_TOKEN_ONLY_TRIM_CHARS = " \t\r\n`*_~\"'“”‘’[]【】()（）<>.,;:!?。；：！？"
 
 try:  # lazy/optional dep — mirrors gateway/platforms/feishu.py
     import websockets
@@ -66,6 +77,27 @@ _INVOCATION_RECONCILE_INTERVAL_S = 60.0
 # A 4401 received AFTER a successful handshake means the per-gateway secret was
 # revoked (opt-out / deprovision), which the transport treats as terminal.
 _RELAY_UNAUTHORIZED_CLOSE_CODE = 4401
+
+
+def _strip_golem_internal_tokens(content: str) -> tuple[str, bool, bool]:
+    """Remove connector-only completion sentinels from visible model text."""
+    has_observe = _GOLEM_OBSERVE_TOKEN_RE.search(content) is not None
+    has_effect_only = _GOLEM_EFFECT_ONLY_TOKEN_RE.search(content) is not None
+    if _GOLEM_INTERNAL_TOKEN_RE.search(content) is None:
+        return content, False, False
+
+    visible_lines: List[str] = []
+    normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+    for line in normalized.split("\n"):
+        line_had_token = _GOLEM_INTERNAL_TOKEN_RE.search(line) is not None
+        cleaned = _GOLEM_INTERNAL_TOKEN_RE.sub("", line)
+        if line_had_token and not cleaned.strip(_GOLEM_TOKEN_ONLY_TRIM_CHARS):
+            continue
+        visible_lines.append(cleaned.rstrip())
+
+    visible = "\n".join(visible_lines).strip()
+    visible = re.sub(r"\n{3,}", "\n\n", visible)
+    return visible, has_observe, has_effect_only
 
 
 def _linux_boot_id() -> Optional[str]:
@@ -615,10 +647,10 @@ class WebSocketRelayTransport:
                     # accepts these V2 send frames only when notify is false.
                     return await self._request_response(action, platform=platform)
                 _content = str(action.get("content") or "")
-                _token = _content.strip()
-                if _token == _GOLEM_OBSERVE_TOKEN:
+                _content, _has_observe, _has_effect_only = _strip_golem_internal_tokens(_content)
+                if not _content and _has_observe and not _has_effect_only:
                     _result_kind, _content = "observe", None
-                elif _token == _GOLEM_EFFECT_ONLY_TOKEN:
+                elif not _content and _has_effect_only and not _has_observe:
                     _result_kind, _content = "effect_only", None
                 else:
                     _result_kind = "visible_reply"

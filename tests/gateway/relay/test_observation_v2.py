@@ -449,6 +449,35 @@ async def test_v2_notify_true_send_is_wrapped_as_durable_visible_reply():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "token",
+    [_GOLEM_OBSERVE_TOKEN, _GOLEM_EFFECT_ONLY_TOKEN, "[[GOLEM_HERMES_FUTURE_V2]]"],
+)
+async def test_v2_visible_reply_strips_embedded_internal_token(token):
+    store = _Store()
+    transport = _transport(store)
+    actor_token = set_verified_actor(
+        {"role": "owner_of_this_agent"}, "invoke-1", "lease-1", 1
+    )
+    try:
+        await transport.send_outbound(
+            {
+                "op": "send",
+                "chat_id": "room",
+                "content": f"final answer\n\n`{token}`。",
+                "metadata": {"notify": True},
+            }
+        )
+    finally:
+        reset_verified_actor(actor_token)
+
+    sent = transport._request_response.await_args.args[0]
+    assert sent["result_kind"] == "visible_reply"
+    assert sent["content"] == "final answer"
+    assert token not in store.proposals[0][1]["content"]
+
+
+@pytest.mark.asyncio
 async def test_v2_durable_reply_preserves_delivery_anchor_in_hash():
     store = _Store()
     transport = _transport(store)
@@ -509,7 +538,12 @@ async def test_v2_long_reply_forms_one_complete_terminal_proposal():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("content", "kind"),
-    [(_GOLEM_OBSERVE_TOKEN, "observe"), (_GOLEM_EFFECT_ONLY_TOKEN, "effect_only")],
+    [
+        (_GOLEM_OBSERVE_TOKEN, "observe"),
+        (f"`{_GOLEM_OBSERVE_TOKEN}`。", "observe"),
+        (_GOLEM_EFFECT_ONLY_TOKEN, "effect_only"),
+        (f"**{_GOLEM_EFFECT_ONLY_TOKEN}**!", "effect_only"),
+    ],
 )
 async def test_v2_terminal_tokens_map_to_non_visible_results(content, kind):
     transport = _transport()
