@@ -1599,6 +1599,33 @@ def init_agent(
     _compression_cfg = _agent_cfg.get("compression", {})
     if not isinstance(_compression_cfg, dict):
         _compression_cfg = {}
+    _request_projection_cfg = _compression_cfg.get("request_projection", {})
+    if not isinstance(_request_projection_cfg, dict):
+        _request_projection_cfg = {}
+    agent._request_projection_enabled = str(
+        _request_projection_cfg.get("enabled", False)
+    ).lower() in {"true", "1", "yes"}
+    try:
+        agent._request_projection_trigger_tokens = max(
+            1, int(_request_projection_cfg.get("trigger_tokens", 50_000))
+        )
+    except (TypeError, ValueError):
+        agent._request_projection_trigger_tokens = 50_000
+    try:
+        agent._request_projection_protect_tail_messages = max(
+            1, int(_request_projection_cfg.get("protect_tail_messages", 20))
+        )
+    except (TypeError, ValueError):
+        agent._request_projection_protect_tail_messages = 20
+    try:
+        agent._request_projection_protect_tail_tokens = max(
+            1, int(_request_projection_cfg.get("protect_tail_tokens", 16_000))
+        )
+    except (TypeError, ValueError):
+        agent._request_projection_protect_tail_tokens = 16_000
+    agent._request_projection_safe_tools_only = str(
+        _request_projection_cfg.get("safe_tools_only", True)
+    ).lower() in {"true", "1", "yes"}
     compression_threshold = float(_compression_cfg.get("threshold", 0.50))
     # Per-model/route compaction-threshold override. Codex gpt-5.4 / gpt-5.5
     # raise to 85% (the Codex backend caps both families at 272K, so the

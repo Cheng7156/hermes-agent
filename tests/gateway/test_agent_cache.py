@@ -169,6 +169,36 @@ class TestAgentConfigSignature:
         )
         assert sig_on != sig_off
 
+    def test_request_projection_change_busts_cache(self):
+        from gateway.run import GatewayRunner
+
+        runtime = {"api_key": "k", "base_url": "u", "provider": "p"}
+        sig_on = GatewayRunner._agent_config_signature(
+            "m",
+            runtime,
+            [],
+            "",
+            cache_keys={
+                "compression.request_projection": {
+                    "enabled": True,
+                    "trigger_tokens": 50_000,
+                }
+            },
+        )
+        sig_off = GatewayRunner._agent_config_signature(
+            "m",
+            runtime,
+            [],
+            "",
+            cache_keys={
+                "compression.request_projection": {
+                    "enabled": False,
+                    "trigger_tokens": 50_000,
+                }
+            },
+        )
+        assert sig_on != sig_off
+
     def test_cache_keys_key_order_does_not_matter(self):
         """Signature must be stable regardless of dict key insertion order."""
         from gateway.run import GatewayRunner
@@ -231,6 +261,10 @@ class TestExtractCacheBustingConfig:
                     "codex_gpt55_autoraise": False,
                     "target_ratio": 0.3,
                     "protect_last_n": 25,
+                    "request_projection": {
+                        "enabled": True,
+                        "trigger_tokens": 50_000,
+                    },
                     "codex_app_server_auto": "hermes",
                     "some_other_key": "ignored",
                 }
@@ -241,6 +275,10 @@ class TestExtractCacheBustingConfig:
         assert out["compression.codex_gpt55_autoraise"] is False
         assert out["compression.target_ratio"] == 0.3
         assert out["compression.protect_last_n"] == 25
+        assert out["compression.request_projection"] == {
+            "enabled": True,
+            "trigger_tokens": 50_000,
+        }
         assert out["compression.codex_app_server_auto"] == "hermes"
 
     def test_missing_keys_yield_none(self):

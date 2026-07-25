@@ -36,6 +36,7 @@ from agent.model_metadata import (
     estimate_messages_tokens_rough,
 )
 from agent.redact import redact_sensitive_text
+from agent.tool_result_classification import NO_EFFECT_TOOL_NAMES
 from agent.turn_context import drop_stale_api_content
 from agent.relay_context import (
     current_relay_observation,
@@ -1973,6 +1974,9 @@ class ContextCompressor(ContextEngine):
     def _prune_old_tool_results(
         self, messages: List[Dict[str, Any]], protect_tail_count: int,
         protect_tail_tokens: int | None = None,
+        eligible_tool_names: frozenset[str] | None = None,
+        deduplicate: bool = True,
+        truncate_tool_args: bool = True,
     ) -> tuple[List[Dict[str, Any]], int]:
         """Replace old tool result contents with informative 1-line summaries.
 
@@ -1981,9 +1985,12 @@ class ContextCompressor(ContextEngine):
             [terminal] ran `npm test` -> exit 0, 47 lines output
             [read_file] read config.py from line 1 (3,400 chars)
 
-        Also deduplicates identical tool results (e.g. reading the same file
-        5x keeps only the newest full copy) and truncates large tool_call
-        arguments in assistant messages outside the protected tail.
+        By default, also deduplicates identical tool results (e.g. reading the
+        same file 5x keeps only the newest full copy) and truncates large
+        tool_call arguments in assistant messages outside the protected tail.
+        ``eligible_tool_names`` can restrict content replacement to a known
+        safe subset; the request-projection path uses that mode while formal
+        compression keeps the historical all-tools behavior.
 
         Walks backward from the end, protecting the most recent messages that
         fall within ``protect_tail_tokens`` (when provided) OR the last
@@ -2045,33 +2052,38 @@ class ContextCompressor(ContextEngine):
         # Pass 1: Deduplicate identical tool results.
         # When the same file is read multiple times, keep only the most recent
         # full copy and replace older duplicates with a back-reference.
-        content_hashes: dict = {}  # hash -> (index, tool_call_id)
-        for i in range(len(result) - 1, -1, -1):
-            msg = result[i]
-            if msg.get("role") != "tool":
-                continue
-            content = msg.get("content") or ""
-            # Multimodal content — dedupe by the text summary if available.
-            if isinstance(content, list):
-                continue
-            if not isinstance(content, str):
-                # Multimodal dict envelopes ({_multimodal: True, content: [...]}) and
-                # other non-string tool-result shapes can't be hashed/deduped by text.
-                continue
-            if len(content) < 200:
-                continue
-            h = hashlib.md5(content.encode("utf-8", errors="replace")).hexdigest()[:12]
-            if h in content_hashes:
-                # This is an older duplicate — replace with back-reference
-                result[i] = {**msg, "content": "[Duplicate tool output — same content as a more recent call]"}
-                pruned += 1
-            else:
-                content_hashes[h] = (i, msg.get("tool_call_id", "?"))
+        if deduplicate:
+            content_hashes: dict = {}  # hash -> (index, tool_call_id)
+            for i in range(len(result) - 1, -1, -1):
+                msg = result[i]
+                if msg.get("role") != "tool":
+                    continue
+                content = msg.get("content") or ""
+                # Multimodal content — dedupe by the text summary if available.
+                if isinstance(content, list):
+                    continue
+                if not isinstance(content, str):
+                    # Multimodal dict envelopes ({_multimodal: True, content: [...]}) and
+                    # other non-string tool-result shapes can't be hashed/deduped by text.
+                    continue
+                if len(content) < 200:
+                    continue
+                h = hashlib.md5(content.encode("utf-8", errors="replace")).hexdigest()[:12]
+                if h in content_hashes:
+                    # This is an older duplicate — replace with back-reference
+                    result[i] = {**msg, "content": "[Duplicate tool output — same content as a more recent call]"}
+                    pruned += 1
+                else:
+                    content_hashes[h] = (i, msg.get("tool_call_id", "?"))
 
         # Pass 2: Replace old tool results with informative summaries
         for i in range(prune_boundary):
             msg = result[i]
             if msg.get("role") != "tool":
+                continue
+            call_id = msg.get("tool_call_id", "")
+            tool_name, tool_args = call_id_to_tool.get(call_id, ("unknown", ""))
+            if eligible_tool_names is not None and tool_name not in eligible_tool_names:
                 continue
             content = msg.get("content", "")
             # Multimodal content (base64 screenshots etc.): strip the image
@@ -2098,8 +2110,6 @@ class ContextCompressor(ContextEngine):
                 continue
             # Only prune if the content is substantial (>200 chars)
             if len(content) > 200:
-                call_id = msg.get("tool_call_id", "")
-                tool_name, tool_args = call_id_to_tool.get(call_id, ("unknown", ""))
                 summary = _summarize_tool_result(tool_name, tool_args, content)
                 result[i] = {**msg, "content": summary}
                 pruned += 1
@@ -2112,25 +2122,78 @@ class ContextCompressor(ContextEngine):
         # result remains valid JSON — otherwise downstream providers 400
         # on every subsequent turn until the broken call falls out of
         # the window. See ``_truncate_tool_call_args_json`` docstring.
-        for i in range(prune_boundary):
-            msg = result[i]
-            if msg.get("role") != "assistant" or not msg.get("tool_calls"):
-                continue
-            new_tcs = []
-            modified = False
-            for tc in msg["tool_calls"]:
-                if isinstance(tc, dict):
-                    args = tc.get("function", {}).get("arguments", "")
-                    if len(args) > 500:
-                        new_args = _truncate_tool_call_args_json(args)
-                        if new_args != args:
-                            tc = {**tc, "function": {**tc["function"], "arguments": new_args}}
-                            modified = True
-                new_tcs.append(tc)
-            if modified:
-                result[i] = {**msg, "tool_calls": new_tcs}
+        if truncate_tool_args:
+            for i in range(prune_boundary):
+                msg = result[i]
+                if msg.get("role") != "assistant" or not msg.get("tool_calls"):
+                    continue
+                new_tcs = []
+                modified = False
+                for tc in msg["tool_calls"]:
+                    if isinstance(tc, dict):
+                        args = tc.get("function", {}).get("arguments", "")
+                        if len(args) > 500:
+                            new_args = _truncate_tool_call_args_json(args)
+                            if new_args != args:
+                                tc = {**tc, "function": {**tc["function"], "arguments": new_args}}
+                                modified = True
+                    new_tcs.append(tc)
+                if modified:
+                    result[i] = {**msg, "tool_calls": new_tcs}
 
         return result, pruned
+
+    def build_request_projection(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        protect_tail_count: int = 20,
+        protect_tail_tokens: int = 16_000,
+        safe_tools_only: bool = True,
+        protect_from_index: int | None = None,
+    ) -> tuple[List[Dict[str, Any]], int]:
+        """Build a non-persistent, deterministic message view for one request.
+
+        Unlike :meth:`compress`, this never summarizes natural-language turns,
+        removes no rows, calls no model, and does not mutate ``messages``.  It
+        only replaces substantial OLD tool results with the same deterministic
+        summaries used by formal compression.  The default safe mode limits
+        replacement to Hermes' explicitly no-effect tools, so unknown/plugin
+        and state-changing results remain verbatim.
+
+        Deduplication and tool-argument truncation stay disabled here: both are
+        useful when permanently compacting a transcript, but an API-only view
+        should preserve exact call structure and the whole protected tail.
+        """
+        protected_count = max(1, int(protect_tail_count))
+        if protect_from_index is not None:
+            try:
+                protected_index = int(protect_from_index)
+            except (TypeError, ValueError):
+                protected_index = -1
+            if (
+                0 <= protected_index < len(messages)
+                and isinstance(messages[protected_index], dict)
+                and messages[protected_index].get("role") == "user"
+            ):
+                protected_count = max(
+                    protected_count,
+                    len(messages) - protected_index,
+                )
+            else:
+                # A stale/invalid current-turn cursor must reduce optimization,
+                # never reduce context available to the model.
+                protected_count = len(messages)
+
+        eligible = NO_EFFECT_TOOL_NAMES if safe_tools_only else None
+        return self._prune_old_tool_results(
+            messages,
+            protect_tail_count=protected_count,
+            protect_tail_tokens=max(1, int(protect_tail_tokens)),
+            eligible_tool_names=eligible,
+            deduplicate=False,
+            truncate_tool_args=False,
+        )
 
     # ------------------------------------------------------------------
     # Summarization

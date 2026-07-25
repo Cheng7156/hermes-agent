@@ -101,6 +101,107 @@ _API_CALL_MODULES = frozenset({
 })
 
 
+def _maybe_build_request_projection(
+    agent: Any,
+    messages: List[Dict[str, Any]],
+    *,
+    effective_system: str,
+    current_turn_user_idx: int | None = None,
+) -> List[Dict[str, Any]]:
+    """Return an API-only old-tool projection, or ``messages`` unchanged.
+
+    The durable/live transcript remains authoritative.  This helper runs at
+    the single request-build chokepoint shared by freshly loaded and cached
+    agents, and fails open so projection bugs can only restore the historical
+    larger request — never block a reply or corrupt session state.
+    """
+    if not getattr(agent, "_request_projection_enabled", False):
+        return messages
+
+    try:
+        trigger_tokens = max(
+            1, int(getattr(agent, "_request_projection_trigger_tokens", 50_000))
+        )
+        before_tokens = estimate_request_tokens_rough(
+            messages,
+            system_prompt=effective_system,
+            tools=getattr(agent, "tools", None) or None,
+        )
+        if before_tokens < trigger_tokens:
+            return messages
+
+        compressor = getattr(agent, "context_compressor", None)
+        projector = getattr(compressor, "build_request_projection", None)
+        if not callable(projector):
+            logger.debug(
+                "Request projection unavailable for context engine session=%s engine=%s",
+                getattr(agent, "session_id", None) or "-",
+                type(compressor).__name__ if compressor is not None else "none",
+            )
+            return messages
+
+        started_at = time.perf_counter()
+        projected, pruned_count = projector(
+            messages,
+            protect_tail_count=getattr(
+                agent, "_request_projection_protect_tail_messages", 20
+            ),
+            protect_tail_tokens=getattr(
+                agent, "_request_projection_protect_tail_tokens", 16_000
+            ),
+            safe_tools_only=getattr(
+                agent, "_request_projection_safe_tools_only", True
+            ),
+            protect_from_index=current_turn_user_idx,
+        )
+        duration_ms = (time.perf_counter() - started_at) * 1000
+        if pruned_count <= 0:
+            logger.debug(
+                "Request projection no-op session=%s before_tokens=%d duration_ms=%.2f",
+                getattr(agent, "session_id", None) or "-",
+                before_tokens,
+                duration_ms,
+            )
+            return messages
+
+        after_tokens = estimate_request_tokens_rough(
+            projected,
+            system_prompt=effective_system,
+            tools=getattr(agent, "tools", None) or None,
+        )
+        saved_tokens = before_tokens - after_tokens
+        if saved_tokens <= 0:
+            logger.debug(
+                "Request projection discarded session=%s before_tokens=%d "
+                "after_tokens=%d duration_ms=%.2f",
+                getattr(agent, "session_id", None) or "-",
+                before_tokens,
+                after_tokens,
+                duration_ms,
+            )
+            return messages
+        logger.info(
+            "Request projection applied session=%s before_tokens=%d "
+            "after_tokens=%d saved_tokens=%d pruned_tool_results=%d "
+            "duration_ms=%.2f safe_tools_only=%s",
+            getattr(agent, "session_id", None) or "-",
+            before_tokens,
+            after_tokens,
+            saved_tokens,
+            pruned_count,
+            duration_ms,
+            bool(getattr(agent, "_request_projection_safe_tools_only", True)),
+        )
+        return projected
+    except Exception:
+        logger.warning(
+            "Request projection failed open session=%s; sending original history",
+            getattr(agent, "session_id", None) or "-",
+            exc_info=True,
+        )
+        return messages
+
+
 def _image_error_max_dimension(error: Exception) -> Optional[int]:
     """Extract a provider-reported image dimension ceiling, if present."""
     parts = []
@@ -858,14 +959,31 @@ def run_conversation(
         from agent.agent_runtime_helpers import repair_message_sequence_with_cursor
         repaired_seq = repair_message_sequence_with_cursor(agent, messages)
         if repaired_seq > 0:
+            current_turn_user_idx = reanchor_current_turn_user_idx(
+                messages, user_message
+            )
+            agent._persist_user_message_idx = current_turn_user_idx
             request_logger.info(
                 "Repaired %s message-alternation violations before request (session=%s)",
                 repaired_seq,
                 agent.session_id or "-",
             )
 
+        effective_system = active_system_prompt or ""
+        if agent.ephemeral_system_prompt:
+            effective_system = (
+                effective_system + "\n\n" + agent.ephemeral_system_prompt
+            ).strip()
+
+        request_messages = _maybe_build_request_projection(
+            agent,
+            messages,
+            effective_system=effective_system,
+            current_turn_user_idx=current_turn_user_idx,
+        )
+
         api_messages = []
-        for idx, msg in enumerate(messages):
+        for idx, msg in enumerate(request_messages):
             api_msg = msg.copy()
 
             # api_content is the persistence sidecar carrying the exact bytes
@@ -952,9 +1070,6 @@ def run_conversation(
         # every turn.  We send it as a single content string so the
         # bytes are byte-stable across turns and upstream prompt caches
         # stay warm.
-        effective_system = active_system_prompt or ""
-        if agent.ephemeral_system_prompt:
-            effective_system = (effective_system + "\n\n" + agent.ephemeral_system_prompt).strip()
         if effective_system:
             api_messages = [{"role": "system", "content": effective_system}] + api_messages
 

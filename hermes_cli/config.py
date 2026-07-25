@@ -1456,6 +1456,13 @@ DEFAULT_CONFIG = {
                                       # set this above 0.75 to override the floor.
         "target_ratio": 0.20,         # fraction of threshold to preserve as recent tail
         "protect_last_n": 20,         # minimum recent messages to keep uncompressed
+        "request_projection": {
+            "enabled": False,         # API-only old-tool cleanup; never rewrites session history
+            "trigger_tokens": 50_000,
+            "protect_tail_messages": 20,
+            "protect_tail_tokens": 16_000,
+            "safe_tools_only": True,  # only known no-side-effect tools are summarized
+        },
         "hygiene_hard_message_limit": 5000,  # gateway session-hygiene force-compress threshold by message count
         "protect_first_n": 3,         # non-system head messages always preserved
                                       # verbatim, in ADDITION to the system prompt
