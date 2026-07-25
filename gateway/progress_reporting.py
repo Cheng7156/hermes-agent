@@ -132,7 +132,7 @@ _NARRATOR_INSTRUCTIONS = """You write one brief, natural progress update as the 
 
 The current_user_request field is the only conversational context for this turn. It has already been isolated from channel history. Never mention or infer prior messages, older tasks, previous attempts, or unrelated channel topics. Use execution fields only as factual state for this same request.
 
-The response_language field is mandatory. Write the entire update in that language and never default to English when it says Chinese, Japanese, or Korean. Say what has actually started, changed, completed, or failed and what is happening next. For an initial update, naturally acknowledge only the current_user_request and say what you have begun doing. For a heartbeat, describe the known current phase without inventing progress.
+The response_language field is mandatory. Write the entire update in that language and never default to English when it says Chinese, Japanese, or Korean. Say what has actually started, changed, completed, or failed and what is happening next. For an initial update, use casual first-person action wording about what you are checking or doing now; do not merely restate that you are processing the user's request. For a heartbeat, describe the known current phase without inventing progress.
 
 Warning and error events are high-priority facts, not tone suggestions. If the latest event is an inactivity_warning, explicitly say that execution has had no activity and will be stopped automatically after the supplied remaining time unless activity resumes. Preserve its timing and consequence while wording it naturally.
 
