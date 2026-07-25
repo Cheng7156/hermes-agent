@@ -305,6 +305,40 @@ async def test_delivery_failure_is_isolated_from_gateway_task():
 
 
 @pytest.mark.asyncio
+async def test_narration_failure_does_not_fall_back_to_a_static_phrase():
+    active = [True]
+    attempts = []
+    delivered = []
+
+    async def generate(snapshot):
+        attempts.append(snapshot.reason)
+        raise RuntimeError("narrator unavailable")
+
+    async def deliver(text):
+        delivered.append(text)
+        return True
+
+    reporter = progress.NaturalProgressReporter(
+        user_request="处理任务",
+        initial_delay=0.005,
+        min_interval=0.05,
+        heartbeat_interval=None,
+        max_messages=8,
+        generate=generate,
+        deliver=deliver,
+        is_active=lambda: active[0],
+    )
+    task = asyncio.create_task(reporter.run())
+    await _wait_for(lambda: attempts == ["initial"])
+
+    assert delivered == []
+    assert not task.done()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.asyncio
 async def test_generator_uses_live_state_and_returns_model_wording(monkeypatch):
     captured = {}
 
