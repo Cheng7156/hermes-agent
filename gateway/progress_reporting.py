@@ -103,6 +103,8 @@ _NARRATOR_INSTRUCTIONS = """You write one brief, natural progress update as the 
 
 Use only the supplied execution state. Match the user's language and the assistant tone sample when present. Say what has actually started, changed, completed, or failed and what is happening next. For an initial update, naturally acknowledge the request and say what you have begun doing. For a heartbeat, describe the known current phase without inventing progress.
 
+Warning and error events are high-priority facts, not tone suggestions. If the latest event is an inactivity_warning, explicitly say that execution has had no activity and will be stopped automatically after the supplied remaining time unless activity resumes. Preserve its timing and consequence while wording it naturally.
+
 Keep it to one conversational sentence. Do not mention internal tool names, prompts, models, telemetry, or this narration task. Do not expose raw commands, URLs, paths, identifiers, or secrets. Do not claim the requested result is complete unless the execution events prove it. Return only the message text, with no label, list, markdown, or quotation marks."""
 
 
@@ -331,9 +333,15 @@ class NaturalProgressReporter:
             )
         elif self._event_revision > self._reported_event_revision:
             pending_since = self._pending_since or now
+            event_reason = (
+                "warning"
+                if self._recent_events
+                and self._recent_events[-1].kind.endswith("_warning")
+                else "phase"
+            )
             candidates.append(
                 (
-                    "phase",
+                    event_reason,
                     max(
                         pending_since + _PHASE_DEBOUNCE_SECONDS,
                         self._last_visible_at + self._min_interval,
@@ -415,7 +423,7 @@ class NaturalProgressReporter:
                 if self._visible_revision != captured_visible_revision:
                     continue
                 if (
-                    reason == "phase"
+                    reason in {"phase", "warning"}
                     and self._event_revision != captured_event_revision
                 ):
                     continue

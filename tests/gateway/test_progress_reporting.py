@@ -191,7 +191,7 @@ async def test_runtime_warning_is_passed_to_the_narrator_as_execution_facts(
         await task
 
     event = generated[-1].recent_events[-1]
-    assert generated[-1].reason == "phase"
+    assert generated[-1].reason == "warning"
     assert event.kind == "inactivity_warning"
     assert event.is_error is True
     assert "300 seconds" in event.preview
@@ -418,5 +418,6 @@ async def test_generator_uses_live_state_and_returns_model_wording(monkeypatch):
     assert result == "已经找到视频，正在下载处理。"
     assert captured["task"] == "progress_narration"
     assert captured["reasoning_config"] == {"enabled": False, "effort": "none"}
+    assert "inactivity_warning" in captured["messages"][0]["content"]
     assert "video_download" in captured["messages"][1]["content"]
     assert captured["main_runtime"]["model"] == "glm-5-turbo"
