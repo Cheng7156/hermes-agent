@@ -44,6 +44,9 @@ def _run_gateway_import(hermes_home: Path, initial_env: dict[str, str]) -> dict[
             "HERMES_MAX_ITERATIONS",
             "HERMES_AGENT_TIMEOUT",
             "HERMES_AGENT_TIMEOUT_WARNING",
+            "HERMES_AGENT_INITIAL_NOTIFY_DELAY",
+            "HERMES_AGENT_PROGRESS_MIN_INTERVAL",
+            "HERMES_AGENT_PROGRESS_MAX_MESSAGES",
             "HERMES_GATEWAY_BUSY_INPUT_MODE",
             "HERMES_GATEWAY_BUSY_TEXT_MODE",
             "HERMES_GATEWAY_PLATFORM_CONNECT_TIMEOUT",
@@ -136,6 +139,31 @@ def test_config_gateway_timeout_wins_over_stale_env(hermes_home: Path) -> None:
 
     assert env.get("HERMES_AGENT_TIMEOUT") == "1800"
     assert env.get("HERMES_AGENT_TIMEOUT_WARNING") == "900"
+
+
+def test_config_natural_progress_limits_win_over_stale_env(hermes_home: Path) -> None:
+    _write_config(
+        hermes_home,
+        agent_cfg={
+            "gateway_initial_notify_delay": 3,
+            "gateway_progress_min_interval": 15,
+            "gateway_progress_max_messages": 8,
+        },
+    )
+    _write_env(
+        hermes_home,
+        {
+            "HERMES_AGENT_INITIAL_NOTIFY_DELAY": "99",
+            "HERMES_AGENT_PROGRESS_MIN_INTERVAL": "99",
+            "HERMES_AGENT_PROGRESS_MAX_MESSAGES": "99",
+        },
+    )
+
+    env = _run_gateway_import(hermes_home, initial_env={})
+
+    assert env.get("HERMES_AGENT_INITIAL_NOTIFY_DELAY") == "3"
+    assert env.get("HERMES_AGENT_PROGRESS_MIN_INTERVAL") == "15"
+    assert env.get("HERMES_AGENT_PROGRESS_MAX_MESSAGES") == "8"
 
 
 def test_config_display_busy_input_mode_wins_over_stale_env(hermes_home: Path) -> None:

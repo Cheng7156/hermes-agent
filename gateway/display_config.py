@@ -45,6 +45,8 @@ _GLOBAL_DEFAULTS: dict[str, Any] = {
     # Gateway-only assistant/status chatter controls. These default on for
     # back-compat, but mobile platforms can opt down to final-answer-first.
     "interim_assistant_messages": True,
+    # true/raw = legacy elapsed-time heartbeats, generic = phrase catalog,
+    # natural = deterministic scheduling with model-written contextual updates.
     "long_running_notifications": True,
     "busy_ack_detail": True,
     # Whether busy_input_mode=steer sends a visible "Steered into current run"
@@ -265,8 +267,11 @@ def _normalise(setting: str, value: Any) -> Any:
     }:
         if isinstance(value, str):
             val = value.strip().lower()
-            if val == "generic" and setting == "long_running_notifications":
-                return "generic"
+            if setting == "long_running_notifications" and val in {
+                "generic",
+                "natural",
+            }:
+                return val
             return val in {"true", "1", "yes", "on", "raw", "verbose"}
         return bool(value)
     if setting == "cleanup_progress":

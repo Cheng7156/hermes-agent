@@ -1822,6 +1822,18 @@ if _config_path.exists():
                 os.environ["HERMES_AGENT_TIMEOUT_WARNING"] = str(_agent_cfg["gateway_timeout_warning"])
             if "gateway_notify_interval" in _agent_cfg:
                 os.environ["HERMES_AGENT_NOTIFY_INTERVAL"] = str(_agent_cfg["gateway_notify_interval"])
+            if "gateway_initial_notify_delay" in _agent_cfg:
+                os.environ["HERMES_AGENT_INITIAL_NOTIFY_DELAY"] = str(
+                    _agent_cfg["gateway_initial_notify_delay"]
+                )
+            if "gateway_progress_min_interval" in _agent_cfg:
+                os.environ["HERMES_AGENT_PROGRESS_MIN_INTERVAL"] = str(
+                    _agent_cfg["gateway_progress_min_interval"]
+                )
+            if "gateway_progress_max_messages" in _agent_cfg:
+                os.environ["HERMES_AGENT_PROGRESS_MAX_MESSAGES"] = str(
+                    _agent_cfg["gateway_progress_max_messages"]
+                )
             if "restart_drain_timeout" in _agent_cfg:
                 os.environ["HERMES_RESTART_DRAIN_TIMEOUT"] = str(_agent_cfg["restart_drain_timeout"])
             if "gateway_auto_continue_freshness" in _agent_cfg:
@@ -19078,8 +19090,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             default: bool = False,
             require_platform_override_for: set[Any] | None = None,
             allow_generic: bool = False,
+            allow_natural: bool = False,
         ) -> str:
-            """Return off|raw|generic for a gateway visibility surface."""
+            """Return the normalized mode for a gateway visibility surface."""
             if require_platform_override_for:
                 current_platform = _gateway_platform_value(source.platform)
                 platform_only = {
@@ -19094,6 +19107,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             value = resolve_display_setting(user_config, platform_key, setting, default)
             if isinstance(value, str) and value.strip().lower() == "generic":
                 return "generic" if allow_generic else "off"
+            if isinstance(value, str) and value.strip().lower() == "natural":
+                return "natural" if allow_natural else "off"
             return "raw" if bool(value) else "off"
 
         def _generic_status_phrase(kind: str, *, tool_name: str | None = None, preview: str | None = None, args: Any = None) -> str:
@@ -19144,6 +19159,21 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             source.platform != Platform.WEBHOOK
             and interim_assistant_messages_mode != "off"
         )
+        _long_running_mode = _display_surface_mode(
+            "long_running_notifications",
+            default=True,
+            allow_generic=True,
+            allow_natural=True,
+        )
+        # Ambient relay observations are never allowed to become visible chat
+        # output. Golem remains the hard authorization boundary, while this
+        # early gate avoids wasting narration calls and rejected progress sends.
+        if str(getattr(source, "relay_trigger_kind", "") or "").lower() == "ambient":
+            _long_running_mode = "off"
+        _natural_progress_enabled = (
+            source.platform != Platform.WEBHOOK
+            and _long_running_mode == "natural"
+        )
         # thinking_progress is independent — if enabled, we need the progress
         # queue even when tool_progress is off (thinking relay uses same infra).
         # Mattermost requires a per-platform opt-in: global scratch-text display
@@ -19159,6 +19189,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         # Queue for progress messages (thread-safe)
         progress_queue = queue.Queue() if needs_progress_queue else None
+        # The natural reporter is created after the status adapter/thread
+        # metadata are resolved. Tool callbacks close over this holder so they
+        # can feed it from the synchronous agent worker thread.
+        progress_reporter_holder: List[Any] = [None]
         last_tool = [None]  # Mutable container for tracking in closure
         last_progress_msg = [None]  # Track last message for dedup
         repeat_count = [0]  # How many times the same message repeated
@@ -19232,6 +19266,20 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         def progress_callback(event_type: str, tool_name: str = None, preview: str = None, args: dict = None, **kwargs):
             """Callback invoked by agent on tool lifecycle events."""
+            _progress_reporter = progress_reporter_holder[0]
+            if (
+                _progress_reporter is not None
+                and tool_name
+                and tool_name != "_thinking"
+                and event_type in {"tool.started", "tool.completed"}
+            ):
+                _progress_reporter.note_tool_event(
+                    event_type,
+                    tool_name,
+                    preview or "",
+                    duration=kwargs.get("duration"),
+                    is_error=bool(kwargs.get("is_error")),
+                )
             # Live status line (Slack's assistant status): stash the current
             # tool phrase on the adapter; the _keep_typing refresh renders it
             # within a couple of seconds. Handled before every other gate
@@ -20151,6 +20199,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 if not _run_still_current():
                     return
                 display_text = text
+                if str(display_text or "").strip() and progress_reporter_holder[0] is not None:
+                    progress_reporter_holder[0].note_natural_update(display_text)
                 if _stream_consumer is not None:
                     if already_streamed:
                         _stream_consumer.on_segment_break()
@@ -20168,6 +20218,185 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     _loop_for_step,
                     logger=logger,
                     log_message="interim_assistant_callback scheduling error",
+                )
+
+            if _natural_progress_enabled and _status_adapter is not None:
+                from agent.message_content import flatten_message_text
+                from gateway.progress_reporting import (
+                    NaturalProgressReporter,
+                    generate_progress_message,
+                )
+
+                def _progress_config_float(
+                    config_key: str,
+                    env_key: str,
+                    default: float,
+                ) -> float:
+                    raw = agent_cfg_local.get(config_key)
+                    if raw is None:
+                        return _float_env(env_key, default)
+                    try:
+                        return float(raw)
+                    except (TypeError, ValueError):
+                        return default
+
+                _initial_progress_delay_raw = _progress_config_float(
+                    "gateway_initial_notify_delay",
+                    "HERMES_AGENT_INITIAL_NOTIFY_DELAY",
+                    3.0,
+                )
+                _initial_progress_delay = (
+                    _initial_progress_delay_raw
+                    if _initial_progress_delay_raw > 0
+                    else None
+                )
+                _progress_min_interval = max(
+                    0.0,
+                    _progress_config_float(
+                        "gateway_progress_min_interval",
+                        "HERMES_AGENT_PROGRESS_MIN_INTERVAL",
+                        15.0,
+                    ),
+                )
+                _progress_max_raw = _progress_config_float(
+                    "gateway_progress_max_messages",
+                    "HERMES_AGENT_PROGRESS_MAX_MESSAGES",
+                    8.0,
+                )
+                _progress_max_messages = max(1, min(32, int(_progress_max_raw)))
+                _natural_heartbeat_raw = _progress_config_float(
+                    "gateway_notify_interval",
+                    "HERMES_AGENT_NOTIFY_INTERVAL",
+                    180.0,
+                )
+                _natural_heartbeat_interval = (
+                    _natural_heartbeat_raw if _natural_heartbeat_raw > 0 else None
+                )
+
+                _assistant_style_sample = ""
+                for _history_item in reversed(history or []):
+                    if not isinstance(_history_item, dict):
+                        continue
+                    if str(_history_item.get("role") or "").lower() != "assistant":
+                        continue
+                    _candidate_style = flatten_message_text(
+                        _history_item.get("content")
+                    ).strip()
+                    if _candidate_style and not _candidate_style.startswith(
+                        "[[GOLEM_"
+                    ):
+                        _assistant_style_sample = _candidate_style
+                        break
+
+                def _progress_run_active() -> bool:
+                    if not _run_still_current():
+                        return False
+                    try:
+                        _exec_ref = _executor_task
+                    except NameError:
+                        _exec_ref = None
+                    if _exec_ref is not None and _exec_ref.done():
+                        return False
+                    _agent_ref = agent_holder[0]
+                    if _agent_ref is None:
+                        if not session_key:
+                            return True
+                        return (
+                            self._running_agents.get(session_key)
+                            is _AGENT_PENDING_SENTINEL
+                        )
+                    if (
+                        session_key
+                        and self._running_agents.get(session_key)
+                        is _AGENT_PENDING_SENTINEL
+                    ):
+                        # The synchronous worker has constructed the agent but
+                        # track_agent's 50ms promotion tick has not run yet.
+                        return True
+                    return self._should_emit_long_running_notification(
+                        session_key,
+                        _agent_ref,
+                        _exec_ref,
+                    )
+
+                def _progress_main_runtime() -> Optional[Dict[str, Any]]:
+                    _agent_ref = agent_holder[0]
+                    _runtime_getter = getattr(
+                        _agent_ref,
+                        "_current_main_runtime",
+                        None,
+                    )
+                    if callable(_runtime_getter):
+                        try:
+                            return _runtime_getter()
+                        except Exception:
+                            logger.debug(
+                                "Could not snapshot main runtime for progress narration",
+                                exc_info=True,
+                            )
+                    return None
+
+                async def _generate_natural_progress(snapshot) -> str:
+                    from agent.aux_accounting import (
+                        reset_accounting_context,
+                        set_accounting_context,
+                    )
+
+                    _accounting_token = set_accounting_context(
+                        getattr(
+                            getattr(self, "_session_db", None),
+                            "_db",
+                            getattr(self, "_session_db", None),
+                        ),
+                        session_id,
+                    )
+                    try:
+                        return await generate_progress_message(
+                            snapshot,
+                            main_runtime=_progress_main_runtime(),
+                        )
+                    finally:
+                        reset_accounting_context(_accounting_token)
+
+                async def _deliver_natural_progress(text: str) -> bool:
+                    if not _progress_run_active():
+                        return False
+                    _adapter = self._adapter_for_source(source)
+                    if _adapter is None:
+                        return False
+                    try:
+                        _result = await _adapter.send(
+                            _status_chat_id,
+                            text,
+                            metadata=_non_conversational_metadata(
+                                _status_thread_metadata,
+                                platform=source.platform,
+                            ),
+                        )
+                    except Exception:
+                        logger.debug(
+                            "Natural progress adapter send failed",
+                            exc_info=True,
+                        )
+                        return False
+                    if not getattr(_result, "success", False):
+                        return False
+                    _message_id = getattr(_result, "message_id", None)
+                    if _cleanup_progress and _message_id:
+                        _cleanup_msg_ids.append(str(_message_id))
+                    return True
+
+                progress_reporter_holder[0] = NaturalProgressReporter(
+                    user_request=message,
+                    assistant_style_sample=_assistant_style_sample,
+                    initial_delay=_initial_progress_delay,
+                    min_interval=_progress_min_interval,
+                    heartbeat_interval=_natural_heartbeat_interval,
+                    max_messages=_progress_max_messages,
+                    generate=_generate_natural_progress,
+                    deliver=_deliver_natural_progress,
+                    is_active=_progress_run_active,
+                    loop=_loop_for_step,
                 )
 
             turn_route = self._resolve_turn_agent_config(message, model, runtime_kwargs)
@@ -20447,6 +20676,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     needs_progress_queue
                     or log_mode_enabled
                     or _live_status_adapter is not None
+                    or _natural_progress_enabled
                 )
                 else None
             )
@@ -21478,12 +21708,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # 0 = disable notifications.
         _NOTIFY_INTERVAL_RAW = _float_env("HERMES_AGENT_NOTIFY_INTERVAL", 180)
         _NOTIFY_INTERVAL = _NOTIFY_INTERVAL_RAW if _NOTIFY_INTERVAL_RAW > 0 else None
-        _long_running_mode = _display_surface_mode(
-            "long_running_notifications",
-            default=True,
-            allow_generic=True,
-        )
-        if _long_running_mode == "off":
+        if _long_running_mode in {"off", "natural"}:
             _NOTIFY_INTERVAL = None
         _notify_start = time.time()
 
@@ -21577,7 +21802,25 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 except Exception as _ne:
                     logger.debug("Long-running notification error: %s", _ne)
 
-        _notify_task = asyncio.create_task(_notify_long_running())
+        async def _start_natural_progress_reporter() -> None:
+            # The reporter is constructed inside run_sync after the live model
+            # runtime and per-turn callbacks are resolved. Wait for that worker
+            # handoff without blocking the event loop, and stop if the turn
+            # finishes before construction completes.
+            while progress_reporter_holder[0] is None:
+                try:
+                    _exec_ref = _executor_task
+                except NameError:
+                    _exec_ref = None
+                if _exec_ref is not None and _exec_ref.done():
+                    return
+                await asyncio.sleep(0.01)
+            await progress_reporter_holder[0].run()
+
+        if _natural_progress_enabled:
+            _notify_task = asyncio.create_task(_start_natural_progress_reporter())
+        else:
+            _notify_task = asyncio.create_task(_notify_long_running())
 
         def _stream_confirmed_final_delivery(
             consumer,
