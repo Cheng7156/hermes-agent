@@ -21931,21 +21931,41 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     if (not _warning_fired and _agent_warning is not None
                             and _idle_secs >= _agent_warning):
                         _warning_fired = True
-                        _warn_adapter = self._adapter_for_source(source)
-                        if _warn_adapter:
-                            _elapsed_warn = int(_agent_warning // 60) or 1
-                            _remaining_mins = int((_agent_timeout - _agent_warning) // 60) or 1
-                            try:
-                                await _warn_adapter.send(
-                                    source.chat_id,
-                                    f"⚠️ No activity for {_elapsed_warn} min. "
-                                    f"If the agent does not respond soon, it will "
-                                    f"be timed out in {_remaining_mins} min. "
-                                    f"You can continue waiting or use /reset.",
-                                    metadata=_status_thread_metadata,
+                        if _natural_progress_enabled:
+                            _progress_reporter = progress_reporter_holder[0]
+                            if _progress_reporter is not None:
+                                _remaining_seconds = max(
+                                    0,
+                                    int(_agent_timeout - _idle_secs),
                                 )
-                            except Exception as _warn_err:
-                                logger.debug("Inactivity warning send error: %s", _warn_err)
+                                _progress_reporter.note_runtime_event(
+                                    "inactivity_warning",
+                                    f"No execution activity for {int(_idle_secs)} seconds. "
+                                    f"The run will stop automatically in "
+                                    f"{_remaining_seconds} seconds if activity does not resume.",
+                                    is_error=True,
+                                )
+                            else:
+                                logger.warning(
+                                    "Natural inactivity warning skipped because the "
+                                    "progress reporter is unavailable"
+                                )
+                        else:
+                            _warn_adapter = self._adapter_for_source(source)
+                            if _warn_adapter:
+                                _elapsed_warn = int(_agent_warning // 60) or 1
+                                _remaining_mins = int((_agent_timeout - _agent_warning) // 60) or 1
+                                try:
+                                    await _warn_adapter.send(
+                                        source.chat_id,
+                                        f"⚠️ No activity for {_elapsed_warn} min. "
+                                        f"If the agent does not respond soon, it will "
+                                        f"be timed out in {_remaining_mins} min. "
+                                        f"You can continue waiting or use /reset.",
+                                        metadata=_status_thread_metadata,
+                                    )
+                                except Exception as _warn_err:
+                                    logger.debug("Inactivity warning send error: %s", _warn_err)
                     if _idle_secs >= _agent_timeout:
                         _inactivity_timeout = True
                         break

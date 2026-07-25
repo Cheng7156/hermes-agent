@@ -58,16 +58,15 @@ def _clean_generated_text(value: Any) -> str:
 @dataclass(frozen=True)
 class ProgressEvent:
     kind: str
-    tool_name: str
+    tool_name: str = ""
     preview: str = ""
     duration_seconds: Optional[float] = None
     is_error: bool = False
 
     def as_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "kind": self.kind,
-            "tool": self.tool_name,
-        }
+        payload: dict[str, Any] = {"kind": self.kind}
+        if self.tool_name:
+            payload["tool"] = self.tool_name
         if self.preview:
             payload["preview"] = self.preview
         if self.duration_seconds is not None:
@@ -216,6 +215,26 @@ class NaturalProgressReporter:
         except RuntimeError:
             pass
 
+    def note_runtime_event(
+        self,
+        kind: str,
+        preview: str = "",
+        *,
+        is_error: bool = False,
+    ) -> None:
+        """Queue a non-tool runtime fact for model-written narration."""
+        if self._closed:
+            return
+        try:
+            self._loop.call_soon_threadsafe(
+                self._record_runtime_event,
+                kind,
+                preview,
+                is_error,
+            )
+        except RuntimeError:
+            pass
+
     def _record_tool_event(
         self,
         event_type: str,
@@ -248,6 +267,25 @@ class NaturalProgressReporter:
                 self._current_tool["preview"] = event.preview
         elif self._current_tool and self._current_tool.get("tool") == event.tool_name:
             self._current_tool = None
+        self._wakeup.set()
+
+    def _record_runtime_event(
+        self,
+        kind: str,
+        preview: str,
+        is_error: bool,
+    ) -> None:
+        if self._closed:
+            return
+        self._recent_events.append(
+            ProgressEvent(
+                kind=_clean_context_text(kind, 80) or "runtime",
+                preview=_clean_context_text(preview, _MAX_PREVIEW_CHARS),
+                is_error=bool(is_error),
+            )
+        )
+        self._event_revision += 1
+        self._pending_since = self._loop.time()
         self._wakeup.set()
 
     def _record_visible_update(self) -> None:

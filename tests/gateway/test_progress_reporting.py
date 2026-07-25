@@ -162,6 +162,43 @@ async def test_tool_phase_changes_are_coalesced_into_contextual_update(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_runtime_warning_is_passed_to_the_narrator_as_execution_facts(
+    monkeypatch,
+):
+    monkeypatch.setattr(progress, "_PHASE_DEBOUNCE_SECONDS", 0.005)
+    active = [True]
+    generated = []
+    delivered = []
+    reporter = _reporter(
+        active=active,
+        generated=generated,
+        delivered=delivered,
+        min_interval=0.0,
+    )
+
+    task = asyncio.create_task(reporter.run())
+    await _wait_for(lambda: len(delivered) == 1)
+    reporter.note_runtime_event(
+        "inactivity_warning",
+        "No execution activity for 300 seconds. The run will stop "
+        "automatically in 300 seconds if activity does not resume.",
+        is_error=True,
+    )
+
+    await _wait_for(lambda: len(delivered) == 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    event = generated[-1].recent_events[-1]
+    assert generated[-1].reason == "phase"
+    assert event.kind == "inactivity_warning"
+    assert event.is_error is True
+    assert "300 seconds" in event.preview
+    assert "tool" not in event.as_dict()
+
+
+@pytest.mark.asyncio
 async def test_phase_generated_during_new_transition_is_rebuilt_from_latest_state(
     monkeypatch,
 ):
