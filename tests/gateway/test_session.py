@@ -195,6 +195,62 @@ class TestBuildSessionContextPrompt:
         assert "Telegram" in prompt
         assert "Home Chat" in prompt
 
+    @pytest.mark.parametrize(
+        ("role", "expected"),
+        [
+            (
+                "participant_not_owner",
+                "The connector verified that the current sender is not your owner",
+            ),
+            (
+                "owner_of_this_agent",
+                "The connector verified that the current sender is your owner",
+            ),
+        ],
+    )
+    def test_relay_prompt_contains_verified_actor_authority(self, role, expected):
+        config = GatewayConfig(
+            platforms={Platform.RELAY: PlatformConfig(enabled=True)},
+        )
+        source = SessionSource(
+            platform=Platform.RELAY,
+            chat_id="group-1",
+            chat_type="group",
+            user_id="member-1",
+            user_name="member",
+            delivered_via_upstream_relay=True,
+            verified_actor_role=role,
+            verified_actor_identity_verified=True,
+        )
+
+        prompt = build_session_context_prompt(build_session_context(source, config))
+
+        assert f"**Verified Relay actor role:** `{role}`" in prompt
+        assert expected in prompt
+
+    @pytest.mark.parametrize(
+        ("delivered", "verified"),
+        [(False, True), (True, False)],
+    )
+    def test_relay_prompt_ignores_untrusted_actor_role(self, delivered, verified):
+        config = GatewayConfig(
+            platforms={Platform.RELAY: PlatformConfig(enabled=True)},
+        )
+        source = SessionSource(
+            platform=Platform.RELAY,
+            chat_id="group-1",
+            chat_type="group",
+            user_id="member-1",
+            delivered_via_upstream_relay=delivered,
+            verified_actor_role="owner_of_this_agent",
+            verified_actor_identity_verified=verified,
+        )
+
+        prompt = build_session_context_prompt(build_session_context(source, config))
+
+        assert "Verified Relay actor role" not in prompt
+        assert "Authority boundary" not in prompt
+
     def test_bluebubbles_prompt_mentions_short_conversational_i_message_format(self):
         config = GatewayConfig(
             platforms={

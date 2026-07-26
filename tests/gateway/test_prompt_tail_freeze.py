@@ -65,6 +65,9 @@ def _make_context(
     user_id: str | None = "9001",
     guild_id: str | None = "777888999",
     message_id: str | None = "1357",
+    delivered_via_upstream_relay: bool = False,
+    verified_actor_role: str | None = None,
+    verified_actor_identity_verified: bool = False,
     shared_multi_user: bool = False,
     connected: list[Platform] | None = None,
     home_channels: dict | None = None,
@@ -81,6 +84,9 @@ def _make_context(
         parent_chat_id=parent_chat_id,
         scope_id=guild_id,
         message_id=message_id,
+        delivered_via_upstream_relay=delivered_via_upstream_relay,
+        verified_actor_role=verified_actor_role,
+        verified_actor_identity_verified=verified_actor_identity_verified,
     )
     connected = connected if connected is not None else [Platform.DISCORD, Platform.TELEGRAM]
     if home_channels is None:
@@ -200,6 +206,44 @@ class TestEphemeralChangeKeyParity:
         b = _make_context(message_id="2468")
         assert _render(a) == _render(b)
         assert _key(runner, a) == _key(runner, b)
+
+    def test_verified_relay_actor_role_change_busts_prompt_pin(self):
+        runner = _make_runner()
+        common = {
+            "platform": Platform.RELAY,
+            "thread_id": None,
+            "parent_chat_id": None,
+            "delivered_via_upstream_relay": True,
+            "verified_actor_identity_verified": True,
+        }
+        participant = _make_context(
+            **common, verified_actor_role="participant_not_owner",
+        )
+        owner = _make_context(
+            **common, verified_actor_role="owner_of_this_agent",
+        )
+
+        assert _render(participant) != _render(owner)
+        assert _key(runner, participant) != _key(runner, owner)
+
+    def test_verified_relay_actor_verification_change_busts_prompt_pin(self):
+        runner = _make_runner()
+        common = {
+            "platform": Platform.RELAY,
+            "thread_id": None,
+            "parent_chat_id": None,
+            "delivered_via_upstream_relay": True,
+            "verified_actor_role": "participant_not_owner",
+        }
+        unverified = _make_context(
+            **common, verified_actor_identity_verified=False,
+        )
+        verified = _make_context(
+            **common, verified_actor_identity_verified=True,
+        )
+
+        assert _render(unverified) != _render(verified)
+        assert _key(runner, unverified) != _key(runner, verified)
 
     def test_key_is_deterministic(self):
         runner = _make_runner()

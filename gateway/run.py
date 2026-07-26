@@ -18047,6 +18047,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         except Exception:
             home_display = ""
 
+        relay_actor_authority: tuple = ()
+        relay_role = str(getattr(src, "verified_actor_role", None) or "")
+        if (
+            bool(getattr(src, "delivered_via_upstream_relay", False))
+            and bool(getattr(src, "verified_actor_identity_verified", False))
+            and relay_role in {"owner_of_this_agent", "participant_not_owner"}
+        ):
+            relay_actor_authority = (relay_role,)
+
         key_tuple = (
             platform,
             str(src.chat_id or ""),
@@ -18060,6 +18069,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             bool(context.shared_multi_user_session),
             discord_ids,
             discord_tools,
+            relay_actor_authority,
             tuple(p.value for p in context.connected_platforms),
             tuple(
                 (
