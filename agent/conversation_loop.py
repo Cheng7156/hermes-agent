@@ -59,6 +59,10 @@ from agent.model_metadata import (
     parse_available_output_tokens_from_error,
     save_context_length,
 )
+from agent.relay_context import (
+    RELAY_REQUIRED_REPLY_RECOVERY_MARKER,
+    is_forbidden_required_observe,
+)
 from agent.process_bootstrap import _install_safe_stdio
 from agent.prompt_caching import apply_anthropic_cache_control
 from agent.retry_utils import (
@@ -866,6 +870,7 @@ def run_conversation(
     interrupted = False
     failed = False
     codex_ack_continuations = 0
+    relay_required_reply_recoveries = 0
     length_continue_retries = 0
     truncated_tool_call_retries = 0
     truncated_response_parts: List[str] = []
@@ -1057,12 +1062,20 @@ def run_conversation(
                 effective_system + "\n\n" + agent.ephemeral_system_prompt
             ).strip()
 
-        request_messages = _maybe_build_request_projection(
-            agent,
-            messages,
-            effective_system=effective_system,
-            current_turn_user_idx=current_turn_user_idx,
-        )
+        request_current_turn_user_idx = current_turn_user_idx
+        if relay_required_reply_recoveries > 0 and current_turn_user_idx >= 0:
+            # A required-reply observe is a local completion-policy failure, not
+            # a new Run. Retry against this turn only; the current user's
+            # api_content sidecar still carries the bounded Relay projection.
+            request_messages = messages[current_turn_user_idx:]
+            request_current_turn_user_idx = 0
+        else:
+            request_messages = _maybe_build_request_projection(
+                agent,
+                messages,
+                effective_system=effective_system,
+                current_turn_user_idx=current_turn_user_idx,
+            )
 
         api_messages = []
         for idx, msg in enumerate(request_messages):
@@ -1081,7 +1094,7 @@ def run_conversation(
             # API-call-time only — the original message in `messages` is
             # never mutated beyond the api_content stamp, so nothing leaks
             # into the clean transcript content.
-            if idx == current_turn_user_idx and msg.get("role") == "user":
+            if idx == request_current_turn_user_idx and msg.get("role") == "user":
                 if isinstance(_api_content, str) and _api_content:
                     # Stamped by the prologue from the same composition —
                     # reuse it so the persisted sidecar and the wire cannot
@@ -5681,6 +5694,46 @@ def run_conversation(
                     length_continue_retries = 0
                 
                 final_response = agent._strip_think_blocks(final_response).strip()
+
+                _current_user_content = (
+                    messages[current_turn_user_idx].get("content")
+                    if 0 <= current_turn_user_idx < len(messages)
+                    and isinstance(messages[current_turn_user_idx], dict)
+                    else None
+                )
+                if (
+                    relay_required_reply_recoveries < 1
+                    and is_forbidden_required_observe(
+                        _current_user_content,
+                        final_response,
+                    )
+                ):
+                    relay_required_reply_recoveries += 1
+                    _recovery_assistant = agent._build_assistant_message(
+                        assistant_message,
+                        "relay_required_reply_recovery",
+                    )
+                    _recovery_assistant[RELAY_REQUIRED_REPLY_RECOVERY_MARKER] = True
+                    messages.append(_recovery_assistant)
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            "[Relay completion correction: The connector-verified current "
+                            "Run requires a visible reply. Re-evaluate the current user's "
+                            "actual request and respond naturally in your configured persona. "
+                            "Do not output an observation/silence marker. You may still call "
+                            "the available tools when the request needs them.]"
+                        ),
+                        RELAY_REQUIRED_REPLY_RECOVERY_MARKER: True,
+                    })
+                    agent._session_messages = messages
+                    final_response = None
+                    request_logger.warning(
+                        "Required-reply Relay turn returned observe; correcting inside "
+                        "the same conversation loop (session=%s)",
+                        agent.session_id or "-",
+                    )
+                    continue
                 
                 final_msg = agent._build_assistant_message(assistant_message, finish_reason)
 
@@ -5689,6 +5742,14 @@ def run_conversation(
                 # verification-stop follow-up. These internal turns are only
                 # for the next API retry and should not become durable
                 # transcript context.
+                messages[:] = [
+                    message
+                    for message in messages
+                    if not (
+                        isinstance(message, dict)
+                        and message.get(RELAY_REQUIRED_REPLY_RECOVERY_MARKER)
+                    )
+                ]
                 while (
                     messages
                     and isinstance(messages[-1], dict)

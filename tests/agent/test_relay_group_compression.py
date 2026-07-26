@@ -10,8 +10,11 @@ from agent.context_compressor import (
 from agent.relay_context import (
     RELAY_OBSERVE_TOKEN,
     current_relay_observation,
+    is_forbidden_required_observe,
+    is_standalone_relay_observe,
     is_projection_api_content,
     prune_relay_observe_turns,
+    relay_requires_visible_reply,
     relay_user_snapshot,
 )
 from gateway.run import _build_gateway_agent_history
@@ -153,6 +156,53 @@ def test_ambient_observe_span_is_removed_but_visible_reply_is_retained():
     assert pairs == 1
     assert rows == 4
     assert replay == messages[4:]
+
+
+def test_required_observe_span_is_removed_as_invalid_history():
+    required = _envelope(
+        "还活着吗",
+        observation_id="required-invalid",
+        trigger_kind="explicit",
+        self_addressed=True,
+        require_visible_reply=True,
+    )
+    visible = _envelope(
+        "干嘛去了",
+        observation_id="required-visible",
+        trigger_kind="explicit",
+        self_addressed=True,
+        require_visible_reply=True,
+    )
+    messages = [
+        {"role": "user", "content": required},
+        {"role": "assistant", "content": f"`{RELAY_OBSERVE_TOKEN}`。"},
+        {"role": "user", "content": visible},
+        {"role": "assistant", "content": "刚才处理事情去了。"},
+    ]
+
+    replay, pairs, rows = prune_relay_observe_turns(messages)
+    assert pairs == 1
+    assert rows == 2
+    assert replay == messages[2:]
+
+
+def test_required_reply_policy_and_wrapped_observe_detection():
+    required = _envelope(
+        "在吗",
+        observation_id="required",
+        trigger_kind="explicit",
+        self_addressed=True,
+        require_visible_reply=True,
+    )
+    ambient = _envelope("路过", observation_id="ambient")
+
+    assert relay_requires_visible_reply(required)
+    assert not relay_requires_visible_reply(ambient)
+    assert is_standalone_relay_observe(RELAY_OBSERVE_TOKEN)
+    assert is_standalone_relay_observe(f"**`{RELAY_OBSERVE_TOKEN}`**。")
+    assert not is_standalone_relay_observe(f"收到\n{RELAY_OBSERVE_TOKEN}")
+    assert is_forbidden_required_observe(required, RELAY_OBSERVE_TOKEN)
+    assert not is_forbidden_required_observe(ambient, RELAY_OBSERVE_TOKEN)
 
 
 def test_tail_budget_uses_api_content_wire_size():

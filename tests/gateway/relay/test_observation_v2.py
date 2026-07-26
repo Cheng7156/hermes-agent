@@ -210,6 +210,7 @@ class _Store:
         self.proposals = []
         self.receipts = []
         self.releases = []
+        self.repairs = []
 
     def commit_relay_proposal(
         self, invocation_id, action, *, dispatch_token=None, dispatch_generation=None
@@ -249,6 +250,11 @@ class _Store:
     def release_relay_invocation_claim(self, *args):
         self.releases.append(args)
         return True
+
+    def repair_invalid_required_observe_proposal(self, invocation_id):
+        self.repairs.append(invocation_id)
+        self.status = "admitted"
+        return {"status": "repaired"}
 
 
 def _transport(store=None) -> WebSocketRelayTransport:
@@ -559,6 +565,60 @@ async def test_v2_terminal_tokens_map_to_non_visible_results(content, kind):
     sent = transport._request_response.await_args.args[0]
     assert sent["result_kind"] == kind
     assert sent["content"] is None
+
+
+@pytest.mark.asyncio
+async def test_rejected_required_observe_repairs_pending_proposal_immediately():
+    store = _Store()
+    transport = _transport(store)
+    transport._request_response = AsyncMock(return_value={
+        "success": False,
+        "error": "invalid observe result",
+    })
+    token = set_verified_actor(
+        {"role": "owner_of_this_agent"}, "invoke-required", "lease-1", 1
+    )
+    try:
+        result = await transport.send_outbound({
+            "op": "commit_run_result_v1",
+            "invocation_id": "invoke-required",
+            "proposal_id": "proposal-required",
+            "result_kind": "observe",
+            "content": None,
+            "effects": [],
+        })
+    finally:
+        reset_verified_actor(token)
+
+    assert result["success"] is False
+    assert store.repairs == ["invoke-required"]
+    assert store.status == "admitted"
+
+
+def test_current_envelope_has_run_specific_completion_policy():
+    observation = _observation()
+    required = WebSocketRelayTransport._trusted_observation_envelope(
+        observation,
+        current=True,
+        trigger_kind="explicit",
+        require_visible_reply=True,
+    )
+    ambient = WebSocketRelayTransport._trusted_observation_envelope(
+        observation,
+        current=True,
+        trigger_kind="ambient",
+        require_visible_reply=False,
+    )
+    historical = WebSocketRelayTransport._trusted_observation_envelope(
+        observation,
+        current=False,
+    )
+
+    assert "A visible reply is required" in required
+    assert _GOLEM_OBSERVE_TOKEN not in required
+    assert "You may remain silent" in ambient
+    assert _GOLEM_OBSERVE_TOKEN in ambient
+    assert "[Relay completion policy]" not in historical
 
 
 @pytest.mark.asyncio

@@ -170,6 +170,78 @@ def _tool_results(handler) -> list[str]:
     return out
 
 
+def _required_relay_message(text: str) -> str:
+    envelope = {
+        "trust": "verified_relay_current_actor",
+        "observation_id": "obs-required",
+        "actor_id": "member-1",
+        "display_name": "Member",
+        "role": "participant_not_owner",
+        "actor_kind": "human",
+        "addressing": {"self": True, "others": False, "quoted_self": False},
+        "trigger_kind": "explicit",
+        "require_visible_reply": True,
+    }
+    return (
+        "[Relay identity envelope]\n"
+        + json.dumps(envelope, ensure_ascii=False, sort_keys=True)
+        + "\nconnector verified\n[Message text]\n"
+        + text
+    )
+
+
+def test_required_relay_observe_recovers_inside_same_turn_with_short_view(agent_env):
+    agent, handler = agent_env
+    observe = "[[GOLEM_HERMES_OBSERVE_V1]]"
+    handler.response_queue.append(_text_resp(observe))
+    handler.response_queue.append(_text_resp("在，刚才走神了一下。"))
+    history = [
+        {"role": "user", "content": "old-secret-context"},
+        {"role": "assistant", "content": "old-answer"},
+    ]
+
+    result = agent.run_conversation(
+        _required_relay_message("还活着吗"),
+        conversation_history=history,
+        task_id="relay-required",
+    )
+
+    assert result["final_response"] == "在，刚才走神了一下。"
+    chat_requests = [request for request in handler.captured_requests if "messages" in request]
+    assert len(chat_requests) == 2
+    first_wire = json.dumps(chat_requests[0]["messages"], ensure_ascii=False)
+    second_wire = json.dumps(chat_requests[1]["messages"], ensure_ascii=False)
+    assert "old-secret-context" in first_wire
+    assert "old-secret-context" not in second_wire
+    assert "还活着吗" in second_wire
+    assert observe in second_wire
+    persisted = json.dumps(result["messages"], ensure_ascii=False)
+    assert observe not in persisted
+    assert "_relay_required_reply_recovery" not in persisted
+
+
+def test_required_relay_recovery_can_continue_through_tools(agent_env):
+    agent, handler = agent_env
+    agent.valid_tool_names = agent.valid_tool_names | {"todo"}
+    observe = "[[GOLEM_HERMES_OBSERVE_V1]]"
+    handler.response_queue.append(_text_resp(observe))
+    handler.response_queue.append(_tc_resp("todo", "{}"))
+    handler.response_queue.append(_text_resp("已经处理好了。"))
+
+    result = agent.run_conversation(
+        _required_relay_message("处理一下这个任务"),
+        conversation_history=[],
+        task_id="relay-required-tool",
+    )
+
+    assert result["final_response"] == "已经处理好了。"
+    assert len([request for request in handler.captured_requests if "messages" in request]) == 3
+    assert _tool_results(handler)
+    persisted = json.dumps(result["messages"], ensure_ascii=False)
+    assert observe not in persisted
+    assert "Relay completion correction" not in persisted
+
+
 @pytest.mark.parametrize("blank", ["", "   ", "\n", "\t "])
 def test_empty_tool_name_gets_terse_error_no_catalog(agent_env, blank):
     """A blank/whitespace tool name must NOT trigger a full tool-catalog dump."""

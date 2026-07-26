@@ -17,6 +17,14 @@ RELAY_MESSAGE_HEADER = "[Message text]"
 RELAY_OBSERVE_TOKEN = "[[GOLEM_HERMES_OBSERVE_V1]]"
 RELAY_EFFECT_ONLY_TOKEN = "[[GOLEM_HERMES_EFFECT_ONLY_V1]]"
 
+RELAY_REQUIRED_REPLY_RECOVERY_MARKER = "_relay_required_reply_recovery"
+
+_RELAY_OBSERVE_TOKEN_RE = re.compile(
+    r"(?i)[`*_~\"'“”‘’]*"
+    r"\[\[\s*GOLEM[\s_-]+HERMES[\s_-]+OBSERVE[\s_-]+V1\s*\]\]"
+    r"[`*_~\"'“”‘’]*\s*[.!?;。！？；]*"
+)
+
 _GATEWAY_TIMESTAMP_PREFIX = re.compile(
     r"^(?:"
     r"\[[A-Z][a-z]{2} \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}"
@@ -149,6 +157,30 @@ def current_relay_observation(content: Any) -> RelayObservation | None:
     )
 
 
+def relay_requires_visible_reply(content: Any) -> bool:
+    """Return the connector-verified completion policy for the current turn."""
+    observation = current_relay_observation(content)
+    return bool(
+        observation is not None
+        and observation.envelope.get("require_visible_reply") is True
+    )
+
+
+def is_standalone_relay_observe(content: Any) -> bool:
+    """Recognize only a standalone observe sentinel with harmless wrapping."""
+    return _RELAY_OBSERVE_TOKEN_RE.fullmatch(content_text(content).strip()) is not None
+
+
+def is_forbidden_required_observe(
+    user_content: Any,
+    assistant_content: Any,
+) -> bool:
+    """True when a required-reply Relay turn attempted to finish silently."""
+    return relay_requires_visible_reply(user_content) and is_standalone_relay_observe(
+        assistant_content
+    )
+
+
 def relay_speaker_label(observation: RelayObservation) -> str:
     """Render an identity-safe label for summaries and deterministic fallbacks."""
     envelope = observation.envelope
@@ -211,19 +243,20 @@ def _terminal_assistant_is_observe(turn: Sequence[Mapping[str, Any]]) -> bool:
     for message in reversed(turn):
         if message.get("role") != "assistant":
             continue
-        return content_text(message.get("content")).strip() == RELAY_OBSERVE_TOKEN
+        return is_standalone_relay_observe(message.get("content"))
     return False
 
 
 def prune_relay_observe_turns(
     messages: Sequence[Mapping[str, Any]],
 ) -> tuple[list[dict[str, Any]], int, int]:
-    """Remove completed ambient-observe spans from replayable transcript state.
+    """Remove internal observe spans from replayable transcript state.
 
     The durable observation ledger and archived SessionDB rows are untouched.
     A span is removed only when its user turn carries a verified Relay envelope
-    with ``trigger_kind=ambient`` and its terminal assistant message is the
-    exact observation token.
+    and its terminal assistant message is the observation token. Valid ambient
+    observations and invalid required-reply observations are both internal
+    protocol state, never useful conversational history.
 
     Returns ``(messages, observe_turns, removed_rows)``.
     """
@@ -246,8 +279,6 @@ def prune_relay_observe_turns(
         observation = current_relay_observation(message.get("content"))
         if (
             observation is not None
-            and observation.envelope.get("trigger_kind") == "ambient"
-            and not bool(observation.envelope.get("require_visible_reply"))
             and _terminal_assistant_is_observe(turn)
         ):
             observe_turns += 1
