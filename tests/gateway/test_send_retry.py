@@ -272,6 +272,22 @@ class TestSendWithRetryFallback:
         assert "plain text" in adapter._send_calls[1][1].lower()
 
     @pytest.mark.asyncio
+    async def test_terminal_protocol_error_skips_plain_text_fallback(self):
+        adapter = _StubAdapter()
+        adapter._send_results = [
+            SendResult(
+                success=False,
+                error="invalid observe result",
+                fallback_allowed=False,
+            ),
+        ]
+
+        result = await adapter._send_with_retry("chat1", "internal-token")
+
+        assert result.success is False
+        assert len(adapter._send_calls) == 1
+
+    @pytest.mark.asyncio
     async def test_fallback_failure_logged_but_not_raised(self):
         adapter = _StubAdapter()
         adapter._send_results = [

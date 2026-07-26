@@ -6367,6 +6367,7 @@ class AIAgent:
             reset_conversation_context,
             set_conversation_context,
         )
+        from agent.relay_context import strip_relay_required_reply_recovery
         # Publish the conversation id for ambient Nous Portal tagging. Every
         # LLM call made inside this turn — main loop, compression, vision,
         # web_extract, session_search, MoA slots, background-review forks
@@ -6401,8 +6402,17 @@ class AIAgent:
                     persist_user_api_content=persist_user_api_content,
                 )
             finally:
-                reset_accounting_context(acct_token)
-                reset_conversation_context(token)
+                try:
+                    live_messages = getattr(self, "_session_messages", None)
+                    if isinstance(live_messages, list):
+                        strip_relay_required_reply_recovery(live_messages)
+                    # An interrupt can arrive before the loop consumes a grace
+                    # call. Do not leak that allowance into a cached agent's
+                    # next user turn.
+                    self._budget_grace_call = False
+                finally:
+                    reset_accounting_context(acct_token)
+                    reset_conversation_context(token)
 
     def chat(self, message: str, stream_callback: Optional[callable] = None) -> str:
         """

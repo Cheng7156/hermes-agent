@@ -6663,6 +6663,15 @@ def test_required_observe_proposal_repair_is_exact_and_reclaimable(tmp_path):
         "i1", dispatch_owner="owner-2"
     )["status"] == "claimed"
 
+    terminated = staged("terminated")
+    result = terminated.terminate_invalid_required_observe_proposal("i1")
+    assert result == {"status": "terminated", "proposal_id": "p1"}
+    status = terminated.get_relay_invocation_status("i1")
+    assert status["status"] == "terminated"
+    assert status["error"] == "invalid observe result"
+    assert terminated.get_relay_proposal_status("p1")["status"] == "terminated"
+    assert terminated.list_relay_invocations_for_reconciliation() == []
+
     for name, kind, required in (
         ("visible", "visible_reply", True),
         ("effect", "effect_only", True),

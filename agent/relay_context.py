@@ -181,6 +181,20 @@ def is_forbidden_required_observe(
     )
 
 
+def strip_relay_required_reply_recovery(messages: list[Any]) -> int:
+    """Remove one-turn Relay correction scaffolding from live history."""
+    original_len = len(messages)
+    messages[:] = [
+        message
+        for message in messages
+        if not (
+            isinstance(message, Mapping)
+            and message.get(RELAY_REQUIRED_REPLY_RECOVERY_MARKER)
+        )
+    ]
+    return original_len - len(messages)
+
+
 def relay_speaker_label(observation: RelayObservation) -> str:
     """Render an identity-safe label for summaries and deterministic fallbacks."""
     envelope = observation.envelope

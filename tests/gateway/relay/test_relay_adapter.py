@@ -126,6 +126,31 @@ async def test_send_without_transport_returns_failure():
     assert result.error == "no transport"
 
 
+@pytest.mark.asyncio
+async def test_invalid_observe_result_disables_generic_fallback():
+    class RejectingTransport:
+        def set_inbound_handler(self, handler):
+            self.handler = handler
+
+        async def send_outbound(self, action, *, platform=None):
+            return {"success": False, "error": "invalid observe result"}
+
+    adapter = RelayAdapter(
+        PlatformConfig(),
+        make_desc(platform="discord"),
+        transport=RejectingTransport(),
+    )
+
+    result = await adapter.send("chat1", "[[GOLEM_HERMES_OBSERVE_V1]]")
+
+    assert result.success is False
+    assert result.fallback_allowed is False
+    assert result.raw_response == {
+        "success": False,
+        "error": "invalid observe result",
+    }
+
+
 class _CaptureTransport:
     """Minimal RelayTransport stand-in that records the outbound action."""
 

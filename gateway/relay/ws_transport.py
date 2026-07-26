@@ -726,22 +726,23 @@ class WebSocketRelayTransport:
             and result.get("error") == "invalid observe result"
         ):
             # The connector has rejected a silent completion for a required
-            # reply. Roll back the local proposal_pending row immediately; the
-            # connector deliberately will not rerun the whole invocation.
+            # reply and has already failed its Run. Make the current local
+            # invocation terminal as part of this response; repair-to-admitted
+            # remains reserved for poisoned proposals discovered on reconnect.
             try:
-                repaired = await asyncio.to_thread(
-                    self._observation_store().repair_invalid_required_observe_proposal,
+                terminated = await asyncio.to_thread(
+                    self._observation_store().terminate_invalid_required_observe_proposal,
                     invocation_id,
                 )
-                if repaired.get("status") not in {"repaired", "not_applicable"}:
+                if terminated.get("status") not in {"terminated", "not_applicable"}:
                     logger.error(
-                        "Required-observe proposal repair returned %s for invocation %s",
-                        repaired.get("status"),
+                        "Required-observe proposal termination returned %s for invocation %s",
+                        terminated.get("status"),
                         invocation_id,
                     )
             except Exception:
                 logger.exception(
-                    "Failed to repair rejected required-observe proposal for invocation %s",
+                    "Failed to terminate rejected required-observe proposal for invocation %s",
                     invocation_id,
                 )
         return result

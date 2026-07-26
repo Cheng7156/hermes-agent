@@ -21,6 +21,7 @@ of the message string.
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import shutil
@@ -218,6 +219,88 @@ def test_required_relay_observe_recovers_inside_same_turn_with_short_view(agent_
     persisted = json.dumps(result["messages"], ensure_ascii=False)
     assert observe not in persisted
     assert "_relay_required_reply_recovery" not in persisted
+
+
+def test_required_relay_observe_uses_one_grace_call_at_budget_boundary(agent_env):
+    agent, handler = agent_env
+    agent.max_iterations = 1
+    observe = "[[GOLEM_HERMES_OBSERVE_V1]]"
+    handler.response_queue.append(_text_resp(observe))
+    handler.response_queue.append(_text_resp("在，我看到了。"))
+
+    result = agent.run_conversation(
+        _required_relay_message("在吗"),
+        conversation_history=[],
+        task_id="relay-required-budget-boundary",
+    )
+
+    chat_requests = [request for request in handler.captured_requests if "messages" in request]
+    assert result["final_response"] == "在，我看到了。"
+    assert len(chat_requests) == 2
+    assert not any(
+        "maximum number of tool-calling iterations" in str(message.get("content") or "")
+        for request in chat_requests
+        for message in request["messages"]
+    )
+    second_roles = [message["role"] for message in chat_requests[1]["messages"]]
+    assert not any(
+        left == right == "user"
+        for left, right in zip(second_roles, second_roles[1:])
+    )
+    assert "_relay_required_reply_recovery" not in json.dumps(
+        result["messages"], ensure_ascii=False
+    )
+    assert agent._budget_grace_call is False
+
+
+def test_required_relay_second_observe_does_not_trigger_summary_or_third_call(agent_env):
+    agent, handler = agent_env
+    agent.max_iterations = 1
+    observe = "[[GOLEM_HERMES_OBSERVE_V1]]"
+    handler.response_queue.extend([_text_resp(observe), _text_resp(observe)])
+
+    result = agent.run_conversation(
+        _required_relay_message("请回复"),
+        conversation_history=[],
+        task_id="relay-required-second-observe",
+    )
+
+    chat_requests = [request for request in handler.captured_requests if "messages" in request]
+    assert result["final_response"] == observe
+    assert len(chat_requests) == 2
+    assert "_relay_required_reply_recovery" not in json.dumps(
+        result["messages"], ensure_ascii=False
+    )
+
+
+def test_required_relay_recovery_cleanup_runs_when_loop_raises(agent_env, monkeypatch):
+    agent, _ = agent_env
+    conversation_loop = importlib.import_module("agent.conversation_loop")
+    agent._session_messages = [
+        {"role": "user", "content": "hello"},
+        {
+            "role": "assistant",
+            "content": "[[GOLEM_HERMES_OBSERVE_V1]]",
+            "_relay_required_reply_recovery": True,
+        },
+        {
+            "role": "user",
+            "content": "correction",
+            "_relay_required_reply_recovery": True,
+        },
+    ]
+    agent._budget_grace_call = True
+
+    def fail_run(*args, **kwargs):
+        raise RuntimeError("provider failed")
+
+    monkeypatch.setattr(conversation_loop, "run_conversation", fail_run)
+
+    with pytest.raises(RuntimeError, match="provider failed"):
+        agent.run_conversation("irrelevant")
+
+    assert agent._session_messages == [{"role": "user", "content": "hello"}]
+    assert agent._budget_grace_call is False
 
 
 def test_required_relay_recovery_can_continue_through_tools(agent_env):

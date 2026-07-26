@@ -211,6 +211,7 @@ class _Store:
         self.receipts = []
         self.releases = []
         self.repairs = []
+        self.terminations = []
 
     def commit_relay_proposal(
         self, invocation_id, action, *, dispatch_token=None, dispatch_generation=None
@@ -255,6 +256,11 @@ class _Store:
         self.repairs.append(invocation_id)
         self.status = "admitted"
         return {"status": "repaired"}
+
+    def terminate_invalid_required_observe_proposal(self, invocation_id):
+        self.terminations.append(invocation_id)
+        self.status = "terminated"
+        return {"status": "terminated"}
 
 
 def _transport(store=None) -> WebSocketRelayTransport:
@@ -568,7 +574,7 @@ async def test_v2_terminal_tokens_map_to_non_visible_results(content, kind):
 
 
 @pytest.mark.asyncio
-async def test_rejected_required_observe_repairs_pending_proposal_immediately():
+async def test_rejected_required_observe_terminates_pending_proposal_immediately():
     store = _Store()
     transport = _transport(store)
     transport._request_response = AsyncMock(return_value={
@@ -591,8 +597,9 @@ async def test_rejected_required_observe_repairs_pending_proposal_immediately():
         reset_verified_actor(token)
 
     assert result["success"] is False
-    assert store.repairs == ["invoke-required"]
-    assert store.status == "admitted"
+    assert store.repairs == []
+    assert store.terminations == ["invoke-required"]
+    assert store.status == "terminated"
 
 
 def test_current_envelope_has_run_specific_completion_policy():

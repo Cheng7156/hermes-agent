@@ -62,6 +62,7 @@ from agent.model_metadata import (
 from agent.relay_context import (
     RELAY_REQUIRED_REPLY_RECOVERY_MARKER,
     is_forbidden_required_observe,
+    strip_relay_required_reply_recovery,
 )
 from agent.process_bootstrap import _install_safe_stdio
 from agent.prompt_caching import apply_anthropic_cache_control
@@ -904,6 +905,7 @@ def run_conversation(
         )
 
     while (api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0) or agent._budget_grace_call:
+        _using_budget_grace_call = bool(agent._budget_grace_call)
         # Reset per-turn checkpoint dedup so each iteration can take one snapshot
         agent._checkpoint_mgr.new_turn()
 
@@ -922,7 +924,7 @@ def run_conversation(
         # Grace call: the budget is exhausted but we gave the model one
         # more chance.  Consume the grace flag so the loop exits after
         # this iteration regardless of outcome.
-        if agent._budget_grace_call:
+        if _using_budget_grace_call:
             agent._budget_grace_call = False
         elif not agent.iteration_budget.consume():
             _turn_exit_reason = "budget_exhausted"
@@ -1389,7 +1391,10 @@ def run_conversation(
             )
             api_call_count -= 1
             agent._api_call_count = api_call_count
-            agent.iteration_budget.refund()
+            if _using_budget_grace_call:
+                agent._budget_grace_call = True
+            else:
+                agent.iteration_budget.refund()
             continue
         
         # Thinking spinner for quiet mode (animated during API call)
@@ -4594,7 +4599,10 @@ def run_conversation(
 
         if _retry.restart_with_compressed_messages:
             api_call_count -= 1
-            agent.iteration_budget.refund()
+            if _using_budget_grace_call:
+                agent._budget_grace_call = True
+            else:
+                agent.iteration_budget.refund()
             # Count compression restarts toward the retry limit to prevent
             # infinite loops when compression reduces messages but not enough
             # to fit the context window.
@@ -4619,7 +4627,10 @@ def run_conversation(
             # the budget/count for the stalled attempt so the fallback gets a
             # fair turn.
             api_call_count -= 1
-            agent.iteration_budget.refund()
+            if _using_budget_grace_call:
+                agent._budget_grace_call = True
+            else:
+                agent.iteration_budget.refund()
             _retry.restart_with_rebuilt_messages = False
             continue
 
@@ -5728,6 +5739,13 @@ def run_conversation(
                     })
                     agent._session_messages = messages
                     final_response = None
+                    if (
+                        api_call_count >= agent.max_iterations
+                        or agent.iteration_budget.remaining <= 0
+                    ):
+                        # A required-reply observe cannot consume the last normal
+                        # iteration and fall into the unrelated summary path.
+                        agent._budget_grace_call = True
                     request_logger.warning(
                         "Required-reply Relay turn returned observe; correcting inside "
                         "the same conversation loop (session=%s)",
@@ -5742,14 +5760,7 @@ def run_conversation(
                 # verification-stop follow-up. These internal turns are only
                 # for the next API retry and should not become durable
                 # transcript context.
-                messages[:] = [
-                    message
-                    for message in messages
-                    if not (
-                        isinstance(message, dict)
-                        and message.get(RELAY_REQUIRED_REPLY_RECOVERY_MARKER)
-                    )
-                ]
+                strip_relay_required_reply_recovery(messages)
                 while (
                     messages
                     and isinstance(messages[-1], dict)

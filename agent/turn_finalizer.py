@@ -65,6 +65,11 @@ def finalize_turn(
     loop). See module docstring.
     """
     from agent.conversation_loop import logger
+    from agent.relay_context import strip_relay_required_reply_recovery
+
+    # Relay correction messages exist only to drive one same-Run retry. Strip
+    # them before summary, trajectory, and persistence on every loop exit.
+    strip_relay_required_reply_recovery(messages)
 
     budget_exhausted = (
         api_call_count >= agent.max_iterations

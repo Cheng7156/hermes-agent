@@ -5049,8 +5049,13 @@ class SessionDB:
             ).rowcount)
         return self._execute_write(_do)
 
-    def repair_invalid_required_observe_proposal(self, invocation_id: str) -> Dict[str, Any]:
-        """Discard the one terminal proposal that the relay can prove is invalid.
+    def _resolve_invalid_required_observe_proposal(
+        self,
+        invocation_id: str,
+        *,
+        terminate: bool,
+    ) -> Dict[str, Any]:
+        """Transition the one proposal that can be proven to be invalid.
 
         A required-reply invocation can never legally commit ``observe``.  Older
         gateway versions synthesized that result when inbound processing returned
@@ -5058,7 +5063,7 @@ class SessionDB:
         rejected it.  Reconnect replay consequently retried the same permanently
         invalid proposal forever.
 
-        Keep this repair deliberately narrow: both durable copies must be the
+        Keep this transition deliberately narrow: both durable copies must be the
         same pending, receipt-free, effect-free observe proposal selected by a
         required-reply invocation.  Visible/effect proposals and anything with a
         receipt remain immutable because replaying those could duplicate output.
@@ -5110,6 +5115,30 @@ class SessionDB:
                 return {"status": "not_repairable"}
 
             proposal_id = str(row["proposal_id"])
+            now = time.time()
+            if terminate:
+                proposal_updated = conn.execute(
+                    """UPDATE relay_proposals SET state='terminated', updated_at=?
+                       WHERE proposal_id=? AND invocation_id=? AND state='pending'
+                         AND receipt_json IS NULL AND payload_hash=? AND payload_json=?""",
+                    (now, proposal_id, invocation_id, row["payload_hash"], row["payload_json"]),
+                ).rowcount
+                if proposal_updated != 1:
+                    raise RuntimeError("required observe proposal termination lost its proposal fence")
+                updated = conn.execute(
+                    """UPDATE relay_invocations
+                       SET state='terminated', error='invalid observe result',
+                           dispatch_lease_until=NULL, dispatch_token=NULL,
+                           dispatch_owner=NULL, updated_at=?
+                       WHERE invocation_id=? AND state='proposal_pending'
+                         AND require_visible_reply=1 AND proposal_id=?
+                         AND result_hash=? AND result_json=?""",
+                    (now, invocation_id, proposal_id, row["result_hash"], row["result_json"]),
+                ).rowcount
+                if updated != 1:
+                    raise RuntimeError("required observe proposal termination lost its invocation fence")
+                return {"status": "terminated", "proposal_id": proposal_id}
+
             conn.execute(
                 """DELETE FROM relay_proposals
                    WHERE proposal_id=? AND invocation_id=? AND state='pending'
@@ -5124,13 +5153,29 @@ class SessionDB:
                    WHERE invocation_id=? AND state='proposal_pending'
                      AND require_visible_reply=1 AND proposal_id=?
                      AND result_hash=? AND result_json=?""",
-                (time.time(), invocation_id, proposal_id, row["result_hash"], row["result_json"]),
+                (now, invocation_id, proposal_id, row["result_hash"], row["result_json"]),
             ).rowcount
             if updated != 1:
                 raise RuntimeError("required observe proposal repair lost its invocation fence")
             return {"status": "repaired", "proposal_id": proposal_id}
 
         return self._execute_write(_do)
+
+    def repair_invalid_required_observe_proposal(self, invocation_id: str) -> Dict[str, Any]:
+        """Discard a stale invalid proposal so a legacy invocation can be reclaimed."""
+        return self._resolve_invalid_required_observe_proposal(
+            invocation_id,
+            terminate=False,
+        )
+
+    def terminate_invalid_required_observe_proposal(
+        self, invocation_id: str
+    ) -> Dict[str, Any]:
+        """Terminate a proposal the connector rejected in the current request."""
+        return self._resolve_invalid_required_observe_proposal(
+            invocation_id,
+            terminate=True,
+        )
 
     def get_relay_invocation_status(self, invocation_id: str) -> Dict[str, Any]:
         with self._lock:

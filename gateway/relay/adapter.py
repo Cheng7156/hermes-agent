@@ -546,6 +546,8 @@ class RelayAdapter(BasePlatformAdapter):
             success=bool(result.get("success")),
             message_id=result.get("message_id"),
             error=result.get("error"),
+            raw_response=result,
+            fallback_allowed=result.get("error") != "invalid observe result",
         )
 
     async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:

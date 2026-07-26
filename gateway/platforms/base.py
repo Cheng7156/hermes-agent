@@ -1932,6 +1932,10 @@ class SendResult:
     # ``None`` (unset / not classified).  Producers should set this via
     # :func:`classify_send_error`.
     error_kind: Optional[str] = None
+    # Some failures are terminal protocol decisions, not alternate formatting
+    # opportunities. Adapters can disable the generic plain-text fallback while
+    # preserving the normal retry/fallback behavior everywhere else.
+    fallback_allowed: bool = True
 
 
 # Machine-readable send-failure categories.  Kept platform-neutral so every
@@ -4285,6 +4289,9 @@ class BasePlatformAdapter(ABC):
         )
 
         if result.success:
+            return result
+
+        if not result.fallback_allowed:
             return result
 
         error_str = result.error or ""
